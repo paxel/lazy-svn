@@ -2,6 +2,7 @@
 
 use std::io;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use lazy_svn::app::App;
 use lazy_svn::svn::Svn;
@@ -35,6 +36,12 @@ fn main() -> ExitCode {
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.quit {
         terminal.draw(|frame| ui::draw(frame, app))?;
+        // Wake up now and then, so a log page read in the background shows up.
+        while !event::poll(Duration::from_millis(100))? {
+            if app.tick() {
+                terminal.draw(|frame| ui::draw(frame, app))?;
+            }
+        }
         if let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
         {

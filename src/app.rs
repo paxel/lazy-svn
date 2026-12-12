@@ -1,8 +1,16 @@
 //! The state of the terminal UI and what each key does to it.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::svn::{FileStatus, Info, Item, Svn};
+use crate::svn::{FileStatus, Info, Item, LogEntry, Svn};
+
+/// How many log entries one `svn log` call reads.
+pub const LOG_PAGE: u32 = 100;
+
+type LogPage = Result<Vec<LogEntry>, String>;
 
 /// The panels of the left column, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +54,13 @@ pub struct App {
     pub info: Option<Info>,
     pub files: Vec<FileStatus>,
     pub file_selected: usize,
-    /// What the main pane shows: the diff of the selected file.
+    pub log: Vec<LogEntry>,
+    pub log_selected: usize,
+    /// The page of log entries being read in the background.
+    log_loading: Option<Receiver<LogPage>>,
+    /// The last page was shorter than a full one: there is no older history.
+    pub log_done: bool,
+    /// What the main pane shows for the selection: a diff, or a revision's details.
     pub main: Vec<String>,
     pub main_scroll: u16,
     /// The last error, shown in the status line until the next key.
@@ -62,6 +76,10 @@ impl App {
             info: None,
             files: Vec::new(),
             file_selected: 0,
+            log: Vec::new(),
+            log_selected: 0,
+            log_loading: None,
+            log_done: false,
             main: Vec::new(),
             main_scroll: 0,
             message: None,
@@ -80,7 +98,90 @@ impl App {
             Err(e) => self.message = Some(e.to_string()),
         }
         self.file_selected = self.file_selected.min(self.files.len().saturating_sub(1));
+        self.log.clear();
+        self.log_selected = 0;
+        self.log_done = false;
+        self.log_loading = None;
+        self.load_log_page();
         self.show_selected();
+    }
+
+    pub fn log_is_loading(&self) -> bool {
+        self.log_loading.is_some()
+    }
+
+    /// Starts reading the next page of the log in the background.
+    fn load_log_page(&mut self) {
+        if self.log_done || self.log_loading.is_some() {
+            return;
+        }
+        let Some(url) = self.info.as_ref().map(|i| i.url.clone()) else {
+            return;
+        };
+        let below = self.log.last().map(|e| e.revision);
+        let svn = self.svn.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let page = svn.log(&url, below, LOG_PAGE).map_err(|e| e.to_string());
+            // The receiver is gone when a reload started over; then the page is not needed.
+            let _ = sender.send(page);
+        });
+        self.log_loading = Some(receiver);
+    }
+
+    /// Takes a finished log page, if any. Returns whether the screen changed.
+    pub fn tick(&mut self) -> bool {
+        let Some(receiver) = &self.log_loading else {
+            return false;
+        };
+        let page = match receiver.try_recv() {
+            Ok(page) => page,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("the log reader stopped".to_string()),
+        };
+        self.log_loading = None;
+        self.add_log_page(page);
+        true
+    }
+
+    fn add_log_page(&mut self, page: LogPage) {
+        match page {
+            Ok(entries) => {
+                self.log_done = entries.len() < LOG_PAGE as usize;
+                self.log.extend(entries);
+            }
+            Err(e) => {
+                self.log_done = true;
+                self.message = Some(e);
+            }
+        }
+        if self.focus == Panel::Log {
+            self.show_selected();
+        }
+    }
+
+    pub fn selected_log_entry(&self) -> Option<&LogEntry> {
+        self.log.get(self.log_selected)
+    }
+
+    fn log_view(&self) -> Vec<String> {
+        let Some(entry) = self.selected_log_entry() else {
+            return Vec::new();
+        };
+        let mut lines = vec![
+            format!("r{} | {} | {}", entry.revision, entry.author, entry.date),
+            String::new(),
+        ];
+        lines.extend(entry.message.lines().map(str::to_string));
+        lines.push(String::new());
+        lines.push("Changed paths:".to_string());
+        lines.extend(
+            entry
+                .paths
+                .iter()
+                .map(|p| format!("  {} {}", p.action, p.path)),
+        );
+        lines
     }
 
     pub fn selected_file(&self) -> Option<&FileStatus> {
@@ -92,7 +193,8 @@ impl App {
         self.main_scroll = 0;
         self.main = match self.focus {
             Panel::Files => self.file_view(),
-            _ => Vec::new(),
+            Panel::Log => self.log_view(),
+            Panel::Info => Vec::new(),
         };
     }
 
@@ -123,14 +225,23 @@ impl App {
     }
 
     fn move_selection(&mut self, down: bool) {
-        if self.focus == Panel::Files && !self.files.is_empty() {
-            self.file_selected = if down {
-                (self.file_selected + 1).min(self.files.len() - 1)
-            } else {
-                self.file_selected.saturating_sub(1)
-            };
-            self.show_selected();
+        let (selected, len) = match self.focus {
+            Panel::Files => (&mut self.file_selected, self.files.len()),
+            Panel::Log => (&mut self.log_selected, self.log.len()),
+            Panel::Info => return,
+        };
+        if len == 0 {
+            return;
         }
+        *selected = if down {
+            (*selected + 1).min(len - 1)
+        } else {
+            selected.saturating_sub(1)
+        };
+        if self.focus == Panel::Log && self.log_selected + 1 == self.log.len() {
+            self.load_log_page();
+        }
+        self.show_selected();
     }
 
     fn focus(&mut self, panel: Panel) {
@@ -163,7 +274,8 @@ impl App {
             Panel::Files => {
                 "j/k: select  PgUp/PgDn: scroll diff  Tab/1-3: panel  r: reload  q: quit"
             }
-            _ => "Tab/1-3: panel  r: reload  q: quit",
+            Panel::Log => "j/k: select  PgUp/PgDn: scroll  Tab/1-3: panel  r: reload  q: quit",
+            Panel::Info => "Tab/1-3: panel  r: reload  q: quit",
         }
     }
 }
@@ -236,6 +348,48 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::PageUp));
         app.handle_key(key(KeyCode::PageUp));
         assert_eq!(app.main_scroll, 0);
+    }
+
+    fn entry(revision: u64) -> LogEntry {
+        LogEntry {
+            revision,
+            author: "alice".into(),
+            date: "2026-12-12T13:41:45.991512Z".into(),
+            message: format!("Change {revision}\n\nbody"),
+            paths: vec![crate::svn::ChangedPath {
+                action: "M".into(),
+                path: "/trunk/a.txt".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_short_page_ends_the_log() {
+        let mut app = app();
+        app.add_log_page(Ok((1..=3).rev().map(entry).collect()));
+        assert!(app.log_done);
+        let mut app = super::tests::app();
+        app.add_log_page(Ok((1..=LOG_PAGE as u64).rev().map(entry).collect()));
+        assert!(!app.log_done);
+    }
+
+    #[test]
+    fn the_main_pane_shows_the_selected_revision() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(5), entry(4)]));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.main[0], "r4 | alice | 2026-12-12T13:41:45.991512Z");
+        assert!(app.main.contains(&"Change 4".to_string()));
+        assert!(app.main.contains(&"  M /trunk/a.txt".to_string()));
+    }
+
+    #[test]
+    fn a_failed_page_shows_the_error_and_stops_paging() {
+        let mut app = app();
+        app.add_log_page(Err("svn: E170013: no server".into()));
+        assert!(app.log_done);
+        assert_eq!(app.message.as_deref(), Some("svn: E170013: no server"));
     }
 
     #[test]

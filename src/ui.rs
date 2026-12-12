@@ -113,7 +113,35 @@ fn diff_line(line: &str) -> Line<'static> {
 }
 
 fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
-    frame.render_widget(Paragraph::new("").block(panel_block(app, Panel::Log)), area);
+    let mut items: Vec<ListItem> = app
+        .log
+        .iter()
+        .map(|entry| {
+            let date = entry.date.get(..10).unwrap_or(&entry.date);
+            let subject = entry.message.lines().next().unwrap_or_default();
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("r{} ", entry.revision),
+                    Style::new().fg(Color::Yellow),
+                ),
+                Span::styled(format!("{} ", entry.author), Style::new().fg(Color::Cyan)),
+                Span::styled(format!("{date} "), Style::new().fg(Color::Gray)),
+                Span::raw(subject.to_string()),
+            ]))
+        })
+        .collect();
+    if app.log_is_loading() {
+        items.push(ListItem::new(Line::styled(
+            "loading…",
+            Style::new().fg(Color::Gray),
+        )));
+    }
+    let selected = (!app.log.is_empty()).then_some(app.log_selected);
+    let mut state = ListState::default().with_selected(selected);
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Log))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn draw_main(frame: &mut Frame, app: &App, area: Rect) {

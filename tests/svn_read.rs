@@ -69,3 +69,28 @@ fn the_files_panel_lists_changes_and_shows_their_diff() {
     ));
     assert_eq!(app.main, vec!["unversioned content".to_string()]);
 }
+
+#[test]
+fn the_log_panel_reads_the_history_in_the_background() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while app.log_is_loading() && std::time::Instant::now() < deadline {
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        app.log.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert!(app.log_done);
+}

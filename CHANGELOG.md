@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Reads the working copy through the `svn` command-line client, which must be installed ([lsvn-1001](https://github.com/paxel/lazy-svn/issues/2)).
 - lazygit-style layout: working copy, Files and Log panels on the left, a main pane on the right, Tab or `1`–`3` to switch panels, `r` to reload ([lsvn-1002](https://github.com/paxel/lazy-svn/issues/3)).
 - Files panel with the status of every changed or unversioned file; the main pane shows the coloured diff of the selected file, or the content of an unversioned one ([lsvn-1003](https://github.com/paxel/lazy-svn/issues/4)).
+- Log panel with the history of the checked-out path, read 100 revisions at a time as you scroll; the main pane shows the selected revision's message and changed paths ([lsvn-1004](https://github.com/paxel/lazy-svn/issues/5)).
 
 ---
 
