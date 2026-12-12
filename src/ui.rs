@@ -314,6 +314,7 @@ pub(crate) mod tests {
             url: "file:///r/trunk".into(),
             relative_url: "^/trunk".into(),
             root: "file:///r".into(),
+            uuid: "1280617a-0d77-4d1c-9834-544e47f3f0e5".into(),
             revision: 7,
         });
         app.focus = Panel::Info;

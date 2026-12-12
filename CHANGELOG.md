@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `g`/Home and `G`/End jump to the first and last row, Ctrl-d/Ctrl-u move half a page, in the lists and in the main pane ([lsvn-1013](https://github.com/paxel/lazy-svn/issues/15)).
 - `/` filters the Files list by path and the Log by message, author or revision, ignoring case; Esc clears the filter ([lsvn-1014](https://github.com/paxel/lazy-svn/issues/16)).
 - Moving through the Files list runs `svn diff` only once per file until `r` or a change to the working copy ([lsvn-1018](https://github.com/paxel/lazy-svn/issues/20)).
+- The log is kept on disk per repository in the cache folder (`~/.cache/lazysvn` on Linux), so a start shows it at once and asks the server only for newer revisions ([lsvn-1019](https://github.com/paxel/lazy-svn/issues/21)).
 
 ---
 

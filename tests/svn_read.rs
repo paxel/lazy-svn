@@ -94,3 +94,28 @@ fn the_log_panel_reads_the_history_in_the_background() {
     );
     assert!(app.log_done);
 }
+
+#[test]
+fn log_since_reads_only_newer_revisions_and_nothing_at_head() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    for (i, text) in ["a\n", "b\n", "c\n"].iter().enumerate() {
+        f.write("a.txt", text);
+        if i == 0 {
+            f.svn(&["add", "-q", "a.txt"]);
+        }
+        f.svn(&["commit", "-q", "-m", "Change a"]);
+    }
+    let svn = Svn::new(&f.wc);
+    let info = svn.info().unwrap();
+    assert_eq!(info.uuid.len(), 36);
+    let newer = svn.log_since(&info.url, 2).unwrap();
+    assert_eq!(
+        newer.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        vec![4, 3]
+    );
+    assert!(svn.log_since(&info.url, 4).unwrap().is_empty());
+}

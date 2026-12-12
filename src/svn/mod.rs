@@ -150,6 +150,17 @@ impl Svn {
         xml::parse_log(&self.run(&args)?)
     }
 
+    /// Every log entry of `url` newer than `revision`, newest first. `revision` must be
+    /// one of `url`'s log: it is asked for too, as `HEAD:<revision+1>` fails at HEAD.
+    pub fn log_since(&self, url: &str, revision: u64) -> Result<Vec<LogEntry>> {
+        let range = format!("HEAD:{revision}");
+        let entries = xml::parse_log(&self.run(&["log", "--xml", "-v", "-r", &range, url])?)?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.revision > revision)
+            .collect())
+    }
+
     /// Puts unversioned paths under version control.
     pub fn add(&self, paths: &[String]) -> Result<String> {
         self.run(&with_paths(&["add", "--"], paths))

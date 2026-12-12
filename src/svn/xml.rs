@@ -48,18 +48,20 @@ pub struct Info {
     pub url: String,
     pub relative_url: String,
     pub root: String,
+    /// The repository's UUID, the same for every checkout of it.
+    pub uuid: String,
     pub revision: u64,
 }
 
 /// One path a revision changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChangedPath {
     pub action: String,
     pub path: String,
 }
 
 /// One revision of `svn log`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LogEntry {
     pub revision: u64,
     pub author: String,
@@ -126,13 +128,18 @@ pub fn parse_info(text: &str) -> Result<Info> {
         .descendants()
         .find(|n| n.has_tag_name("entry"))
         .ok_or_else(|| SvnError::Parse("svn info without <entry>".to_string()))?;
-    let root = child(entry, "repository")
+    let repository = child(entry, "repository");
+    let root = repository
         .map(|r| child_text(r, "root"))
+        .unwrap_or_default();
+    let uuid = repository
+        .map(|r| child_text(r, "uuid"))
         .unwrap_or_default();
     Ok(Info {
         url: child_text(entry, "url"),
         relative_url: child_text(entry, "relative-url"),
         root,
+        uuid,
         revision: revision(entry)?,
     })
 }
@@ -222,6 +229,7 @@ mod tests {
         assert_eq!(info.url, "file:///tmp/repo/trunk");
         assert_eq!(info.relative_url, "^/trunk");
         assert_eq!(info.root, "file:///tmp/repo");
+        assert_eq!(info.uuid, "1280617a-0d77-4d1c-9834-544e47f3f0e5");
         assert_eq!(info.revision, 1);
     }
 

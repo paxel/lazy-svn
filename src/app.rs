@@ -6,6 +6,7 @@ use std::thread;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::cache::LogStore;
 use crate::svn::{FileStatus, Info, Item, LogEntry, Svn, SvnError};
 use crate::ui::Areas;
 
@@ -13,6 +14,15 @@ use crate::ui::Areas;
 pub const LOG_PAGE: u32 = 100;
 
 type LogPage = Result<Vec<LogEntry>, SvnError>;
+
+/// Which part of the log a background read asks the server for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogRead {
+    /// The next page below the oldest revision shown.
+    Older,
+    /// Every revision newer than the newest stored one, `since`.
+    Newer { since: u64 },
+}
 
 /// The panels of the left column, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +129,12 @@ pub struct App {
     pub log_filter: String,
     /// The focused list's filter is being typed: every key goes to it.
     pub filtering: bool,
-    /// The page of log entries being read in the background.
-    log_loading: Option<Receiver<LogPage>>,
+    /// The part of the log being read in the background.
+    log_loading: Option<(LogRead, Receiver<LogPage>)>,
+    /// Where the log is kept between starts; `None` keeps nothing.
+    pub cache_dir: Option<std::path::PathBuf>,
+    /// The stored log of the working copy's repository and path.
+    log_store: Option<LogStore>,
     /// The last page was shorter than a full one: there is no older history.
     pub log_done: bool,
     /// What the main pane shows for the selection: a diff, or a revision's details.
@@ -154,6 +168,8 @@ impl App {
             log_filter: String::new(),
             filtering: false,
             log_loading: None,
+            cache_dir: None,
+            log_store: None,
             log_done: false,
             main: Vec::new(),
             file_views: HashMap::new(),
@@ -184,8 +200,47 @@ impl App {
         self.log_selected = 0;
         self.log_done = false;
         self.log_loading = None;
-        self.load_log_page();
+        self.log_store = self.open_log_store();
+        self.load_stored_log();
         self.show_selected();
+    }
+
+    fn open_log_store(&self) -> Option<LogStore> {
+        let dir = self.cache_dir.as_ref()?;
+        let info = self.info.as_ref()?;
+        LogStore::open(dir, &info.uuid, &info.relative_url)
+    }
+
+    /// Shows the stored log and asks the server only for newer revisions; without a
+    /// stored log, reads the first page.
+    fn load_stored_log(&mut self) {
+        let stored = match self.log_store.as_ref().map(LogStore::read) {
+            Some(Ok(entries)) => entries,
+            Some(Err(e)) => {
+                self.message = Some(format!("cannot read the stored log: {e}"));
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        match stored.first().map(|e| e.revision) {
+            Some(since) => {
+                self.log = stored;
+                self.read_log(LogRead::Newer { since });
+            }
+            None => self.load_log_page(),
+        }
+    }
+
+    /// Adds revisions read from the server to the stored log.
+    fn store_log(&mut self, entries: &[LogEntry]) {
+        if let Some(store) = &self.log_store
+            && let Err(e) = store.append(entries)
+        {
+            self.message = Some(format!(
+                "cannot store the log in {}: {e}",
+                store.file().display()
+            ));
+        }
     }
 
     pub fn log_is_loading(&self) -> bool {
@@ -197,6 +252,10 @@ impl App {
         if self.log_done || self.log_loading.is_some() {
             return;
         }
+        self.read_log(LogRead::Older);
+    }
+
+    fn read_log(&mut self, read: LogRead) {
         let Some(url) = self.info.as_ref().map(|i| i.url.clone()) else {
             return;
         };
@@ -204,18 +263,22 @@ impl App {
         let svn = self.svn.clone();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let page = svn.log(&url, below, LOG_PAGE);
+            let page = match read {
+                LogRead::Older => svn.log(&url, below, LOG_PAGE),
+                LogRead::Newer { since } => svn.log_since(&url, since),
+            };
             // The receiver is gone when a reload started over; then the page is not needed.
             let _ = sender.send(page);
         });
-        self.log_loading = Some(receiver);
+        self.log_loading = Some((read, receiver));
     }
 
     /// Takes a finished log page, if any. Returns whether the screen changed.
     pub fn tick(&mut self) -> bool {
-        let Some(receiver) = &self.log_loading else {
+        let Some((read, receiver)) = &self.log_loading else {
             return false;
         };
+        let read = *read;
         let page = match receiver.try_recv() {
             Ok(page) => page,
             Err(TryRecvError::Empty) => return false,
@@ -224,17 +287,33 @@ impl App {
             }
         };
         self.log_loading = None;
-        self.add_log_page(page);
+        self.add_log_result(read, page);
         true
     }
 
-    fn add_log_page(&mut self, page: LogPage) {
-        match page {
-            Ok(entries) => {
+    fn add_log_result(&mut self, read: LogRead, page: LogPage) {
+        let kept = self.selected_log_entry().map(|e| e.revision);
+        match (read, page) {
+            (LogRead::Older, Ok(entries)) => {
                 self.log_done = entries.len() < LOG_PAGE as usize;
+                self.store_log(&entries);
                 self.log.extend(entries);
             }
-            Err(e) if e.is_auth() => {
+            (LogRead::Newer { .. }, Ok(mut entries)) => {
+                self.store_log(&entries);
+                entries.append(&mut self.log);
+                self.log = entries;
+                // Keep the revision the user is looking at selected.
+                let log = &self.log;
+                if let Some(position) = self
+                    .visible_log()
+                    .iter()
+                    .position(|&i| log.get(i).map(|e| e.revision) == kept)
+                {
+                    self.log_selected = position;
+                }
+            }
+            (_, Err(e)) if e.is_auth() => {
                 // Let svn ask for the login once; the reload after it reads the log again.
                 self.log_done = true;
                 if let Some(info) = &self.info {
@@ -243,8 +322,10 @@ impl App {
                     });
                 }
             }
-            Err(e) => {
-                self.log_done = true;
+            (read, Err(e)) => {
+                if read == LogRead::Older {
+                    self.log_done = true;
+                }
                 self.message = Some(e.to_string());
             }
         }
@@ -732,6 +813,12 @@ pub(crate) mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    impl App {
+        fn add_log_page(&mut self, page: LogPage) {
+            self.add_log_result(LogRead::Older, page);
+        }
+    }
+
     pub(crate) fn app() -> App {
         App::new(Svn::new("/nonexistent"))
     }
@@ -981,6 +1068,7 @@ pub(crate) mod tests {
             url: "https://svn.example/trunk".into(),
             relative_url: "^/trunk".into(),
             root: "https://svn.example".into(),
+            uuid: "1280617a-0d77-4d1c-9834-544e47f3f0e5".into(),
             revision: 1,
         });
         app.add_log_page(Err(auth_error(&["log"])));
@@ -1102,6 +1190,7 @@ pub(crate) mod tests {
             url: "file:///nonexistent".into(),
             relative_url: "^/".into(),
             root: "file:///nonexistent".into(),
+            uuid: "1280617a-0d77-4d1c-9834-544e47f3f0e5".into(),
             revision: 1,
         });
         app.add_log_page(Ok((1..=LOG_PAGE as u64).rev().map(entry).collect()));
@@ -1239,6 +1328,97 @@ pub(crate) mod tests {
         app.show_selected();
         assert!(app.message.is_some());
         assert!(app.file_views.is_empty());
+    }
+
+    fn trunk() -> Info {
+        Info {
+            url: "file:///nonexistent/trunk".into(),
+            relative_url: "^/trunk".into(),
+            root: "file:///nonexistent".into(),
+            uuid: "1280617a-0d77-4d1c-9834-544e47f3f0e5".into(),
+            revision: 1,
+        }
+    }
+
+    fn revisions(log: &[LogEntry]) -> Vec<u64> {
+        log.iter().map(|e| e.revision).collect()
+    }
+
+    fn reading(app: &App) -> Option<LogRead> {
+        app.log_loading.as_ref().map(|(read, _)| *read)
+    }
+
+    #[test]
+    fn a_stored_log_shows_at_once_and_only_newer_revisions_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(dir.path(), &trunk().uuid, "^/trunk").unwrap();
+        store.append(&[entry(5), entry(4)]).unwrap();
+        let mut app = app();
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.info = Some(trunk());
+        app.reload();
+        assert_eq!(revisions(&app.log), vec![5, 4]);
+        assert_eq!(reading(&app), Some(LogRead::Newer { since: 5 }));
+        app.focus = Panel::Log;
+        app.handle_key(key(KeyCode::Char('j')));
+        app.add_log_result(LogRead::Newer { since: 5 }, Ok(vec![entry(7), entry(6)]));
+        assert_eq!(revisions(&app.log), vec![7, 6, 5, 4]);
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(4));
+        assert_eq!(revisions(&store.read().unwrap()), vec![7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn pages_read_from_the_server_are_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.info = Some(trunk());
+        app.reload();
+        assert_eq!(reading(&app), Some(LogRead::Older));
+        app.add_log_page(Ok(vec![entry(3), entry(1)]));
+        let store = LogStore::open(dir.path(), &trunk().uuid, "^/trunk").unwrap();
+        assert_eq!(revisions(&store.read().unwrap()), vec![3, 1]);
+    }
+
+    #[test]
+    fn without_a_cache_folder_nothing_is_stored() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.reload();
+        assert_eq!(app.log_store, None);
+        assert_eq!(reading(&app), Some(LogRead::Older));
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_written_only_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "").unwrap();
+        let mut app = app();
+        app.cache_dir = Some(blocker);
+        app.info = Some(trunk());
+        app.reload();
+        app.add_log_page(Ok(vec![entry(2)]));
+        assert_eq!(revisions(&app.log), vec![2]);
+        assert!(
+            app.message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("cannot store the log in"))
+        );
+    }
+
+    #[test]
+    fn a_failed_newer_read_keeps_paging_the_stored_log() {
+        let mut app = app();
+        app.add_log_result(
+            LogRead::Newer { since: 5 },
+            Err(SvnError::Failed {
+                args: vec!["log".into()],
+                stderr: "svn: E170013: no server".into(),
+            }),
+        );
+        assert!(!app.log_done);
+        assert_eq!(app.message.as_deref(), Some("svn: E170013: no server"));
     }
 
     #[test]

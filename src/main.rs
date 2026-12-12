@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use lazy_svn::app::{App, editor_command};
+use lazy_svn::cache::cache_dir;
 use lazy_svn::external;
 use lazy_svn::svn::Svn;
 use lazy_svn::ui;
@@ -29,6 +30,7 @@ struct Cli {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let mut app = App::new(Svn::new(cli.path).with_program(cli.svn));
+    app.cache_dir = cache_dir(std::env::consts::OS, |name| std::env::var(name).ok());
     // Refuse to start outside a working copy, before the screen is taken over.
     if let Err(e) = app.svn.info() {
         eprintln!("lazysvn: {e}");
