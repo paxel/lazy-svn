@@ -99,6 +99,21 @@ impl Svn {
         command
     }
 
+    /// The command `svn <args>` without `--non-interactive`, so svn can ask for a login.
+    pub fn interactive(&self, args: &[String]) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(args).current_dir(&self.dir);
+        command
+    }
+
+    /// `svn <args>` as the user would type it.
+    pub fn command_line(&self, args: &[String]) -> String {
+        std::iter::once(self.program.display().to_string())
+            .chain(args.iter().cloned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// Runs `svn --non-interactive <args>` and returns its standard output.
     pub fn run(&self, args: &[&str]) -> Result<String> {
         let output = self
@@ -221,6 +236,20 @@ mod tests {
         assert!(failed("svn: E170001: Authorization failed").is_auth());
         assert!(failed("svn: E230001: Server SSL certificate verification failed").is_auth());
         assert!(!failed("svn: E155007: not a working copy").is_auth());
+    }
+
+    #[test]
+    fn the_interactive_rerun_lets_svn_ask() {
+        let svn = Svn::new("wc").with_program("/opt/svn/bin/svn");
+        let args = vec!["commit".to_string(), "-m".to_string(), "msg".to_string()];
+        let command = svn.interactive(&args);
+        assert_eq!(command.get_program(), "/opt/svn/bin/svn");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["commit", "-m", "msg"]
+        );
+        assert_eq!(command.get_current_dir(), Some(Path::new("wc")));
+        assert_eq!(svn.command_line(&args), "/opt/svn/bin/svn commit -m msg");
     }
 
     #[test]

@@ -85,15 +85,8 @@ fn run_external(external: &External, svn: &Svn) -> io::Result<()> {
             Ok(())
         }
         External::Interactive { args } => {
-            println!(
-                "svn needs a login: running `{} {}`",
-                svn.program().display(),
-                args.join(" ")
-            );
-            let status = Command::new(svn.program())
-                .args(args)
-                .current_dir(svn.dir())
-                .status()?;
+            println!("svn needs a login: running `{}`", svn.command_line(args));
+            let status = svn.interactive(args).status()?;
             print!("\nsvn finished ({status}). Press Enter to return to lazysvn.");
             io::stdout().flush()?;
             io::stdin().read_line(&mut String::new())?;
