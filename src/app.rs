@@ -1706,8 +1706,8 @@ pub(crate) mod tests {
         app.handle_mouse(click(3, 4));
         app.handle_mouse(click(3, 9));
         assert_eq!(app.file_selected, 2);
-        // The Log panel starts at row 16.
-        app.handle_mouse(click(3, 18));
+        // The Log panel starts at row 17; its third revision is drawn on row 20.
+        app.handle_mouse(click(3, 20));
         assert_eq!(app.focus, Panel::Log);
         assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1));
         app.handle_mouse(click(3, 1));
@@ -1724,13 +1724,13 @@ pub(crate) mod tests {
         screen(&mut app);
         many_files(&mut app, 30);
         app.handle_key(key(KeyCode::Char('G')));
-        // 10 rows shown, the last one selected: the list shows f20 to f29.
+        // 11 rows shown, the last one selected: the list shows f19 to f29.
         assert_eq!(
             list_offset(app.file_selected, inner_rows(app.areas.files)),
-            20
+            19
         );
         app.handle_mouse(click(3, 5));
-        assert_eq!(app.file_selected, 20);
+        assert_eq!(app.file_selected, 19);
     }
 
     #[test]
