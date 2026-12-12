@@ -419,7 +419,7 @@ pub(crate) mod tests {
         app.filtering = true;
         let screen = render(&app);
         assert!(screen.contains("[2] Files /b▏"));
-        assert!(screen.contains("Esc: clear it"));
+        assert!(screen.contains("Enter: keep the filter  Esc: clear"));
     }
 
     #[test]
@@ -430,7 +430,7 @@ pub(crate) mod tests {
         assert!(render(&app).contains("[3] Log search: needle "));
         app.focus = Panel::Log;
         app.filtering = true;
-        assert!(render(&app).contains("Enter: search the whole log on the server"));
+        assert!(render(&app).contains("Enter: search the server"));
     }
 
     #[test]

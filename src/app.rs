@@ -806,6 +806,12 @@ impl App {
     }
 
     fn handle_filter_key(&mut self, key: KeyEvent) {
+        // The arrows pick a row of the filtered list without leaving the filter.
+        match key.code {
+            KeyCode::Down => return self.move_selection(true),
+            KeyCode::Up => return self.move_selection(false),
+            _ => {}
+        }
         let mut text = self.filter_mut().cloned().unwrap_or_default();
         match key.code {
             KeyCode::Esc => {
@@ -950,10 +956,10 @@ impl App {
             None => {}
         }
         if self.filtering && self.focus == Panel::Log {
-            return "type to filter  Enter: search the whole log on the server  Esc: clear it";
+            return "type to filter  Up/Down: select  Enter: search the server  Esc: clear";
         }
         if self.filtering {
-            return "type to filter  Enter: keep the filter  Esc: clear it";
+            return "type to filter  Up/Down: select  Enter: keep the filter  Esc: clear";
         }
         if self.main_focused {
             return "j/k: scroll  PgUp/PgDn: page  Esc/h: back to the panel  q: quit";
@@ -1402,6 +1408,21 @@ pub(crate) mod tests {
         assert_eq!(app.files_filter, "");
         assert_eq!(app.visible_files().len(), 3);
         assert_eq!(app.file_selected, 0);
+    }
+
+    #[test]
+    fn the_arrows_select_while_the_filter_is_typed() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(12), entry(11), entry(2)]));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "r1");
+        app.handle_key(key(KeyCode::Down));
+        assert!(app.filtering);
+        assert_eq!(app.log_filter, "r1");
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(11));
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(12));
     }
 
     #[test]
