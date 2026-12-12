@@ -22,6 +22,10 @@ pub enum SvnError {
 impl fmt::Display for SvnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            SvnError::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound => write!(
+                f,
+                "svn is not installed or not on PATH; install Subversion's command-line client"
+            ),
             SvnError::Spawn(e) => write!(f, "cannot run svn: {e}"),
             SvnError::Failed { stderr, .. } => write!(f, "{}", stderr.trim()),
             SvnError::Parse(e) => write!(f, "cannot read svn output: {e}"),
@@ -161,6 +165,17 @@ mod tests {
             args: vec!["update".into()],
             stderr: stderr.into(),
         }
+    }
+
+    #[test]
+    fn a_missing_svn_says_what_to_install() {
+        let missing = SvnError::Spawn(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(
+            missing.to_string(),
+            "svn is not installed or not on PATH; install Subversion's command-line client"
+        );
+        let denied = SvnError::Spawn(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(denied.to_string().starts_with("cannot run svn: "));
     }
 
     #[test]
