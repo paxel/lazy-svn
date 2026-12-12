@@ -4,9 +4,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, Panel};
+use crate::svn::Item;
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let [body, status] =
@@ -55,11 +56,60 @@ fn draw_info(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+fn selection_style() -> Style {
+    Style::new()
+        .bg(Color::DarkGray)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn item_color(item: &Item) -> Color {
+    match item {
+        Item::Modified | Item::Replaced => Color::Yellow,
+        Item::Added => Color::Green,
+        Item::Deleted | Item::Missing | Item::Conflicted | Item::Obstructed => Color::Red,
+        Item::Unversioned | Item::Other(_) => Color::Gray,
+    }
+}
+
 fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
-    frame.render_widget(
-        Paragraph::new("").block(panel_block(app, Panel::Files)),
-        area,
-    );
+    let items: Vec<ListItem> = app
+        .files
+        .iter()
+        .map(|file| {
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{} ", file.item.letter()),
+                    Style::new().fg(item_color(&file.item)),
+                ),
+                Span::raw(file.path.clone()),
+            ]))
+        })
+        .collect();
+    let selected = (!app.files.is_empty()).then_some(app.file_selected);
+    let mut state = ListState::default().with_selected(selected);
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Files))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+/// Colours one line of a unified diff.
+fn diff_line(line: &str) -> Line<'static> {
+    let color = if line.starts_with("+++") || line.starts_with("---") {
+        Some(Color::White)
+    } else if line.starts_with('+') {
+        Some(Color::Green)
+    } else if line.starts_with('-') {
+        Some(Color::Red)
+    } else if line.starts_with("@@") {
+        Some(Color::Cyan)
+    } else {
+        None
+    };
+    match color {
+        Some(color) => Line::styled(line.to_string(), Style::new().fg(color)),
+        None => Line::raw(line.to_string()),
+    }
 }
 
 fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
@@ -75,11 +125,12 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(format!("Revision:   {}", info.revision)),
             Line::from(format!("Directory:  {}", app.svn.dir().display())),
         ],
-        _ => Vec::new(),
+        (Panel::Files, _) => app.main.iter().map(|l| diff_line(l)).collect(),
+        _ => app.main.iter().map(|l| Line::raw(l.clone())).collect(),
     };
     frame.render_widget(
         Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
+            .scroll((app.main_scroll, 0))
             .block(Block::bordered()),
         area,
     );
@@ -132,6 +183,28 @@ pub(crate) mod tests {
         assert!(screen.contains("^/trunk"));
         assert!(screen.contains("URL:        file:///r/trunk"));
         assert!(screen.contains("q: quit"));
+    }
+
+    #[test]
+    fn files_show_their_status_letter_and_the_diff() {
+        let mut app = app();
+        app.files = vec![crate::svn::FileStatus {
+            path: "src/a.txt".into(),
+            item: Item::Modified,
+        }];
+        app.main = vec!["@@ -1 +1 @@".into(), "-old".into(), "+new".into()];
+        let screen = render(&app);
+        assert!(screen.contains("M src/a.txt"));
+        assert!(screen.contains("+new"));
+    }
+
+    #[test]
+    fn diff_lines_are_coloured() {
+        assert_eq!(diff_line("+x").style.fg, Some(Color::Green));
+        assert_eq!(diff_line("-x").style.fg, Some(Color::Red));
+        assert_eq!(diff_line("@@ -1 +1 @@").style.fg, Some(Color::Cyan));
+        assert_eq!(diff_line("+++ a.txt").style.fg, Some(Color::White));
+        assert_eq!(diff_line(" x").style.fg, None);
     }
 
     #[test]

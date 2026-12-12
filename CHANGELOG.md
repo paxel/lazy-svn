@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `lazysvn` command that opens a terminal UI for the Subversion working copy in the current directory; `q` quits ([lsvn-1000](https://github.com/paxel/lazy-svn/issues/1)).
 - Reads the working copy through the `svn` command-line client, which must be installed ([lsvn-1001](https://github.com/paxel/lazy-svn/issues/2)).
 - lazygit-style layout: working copy, Files and Log panels on the left, a main pane on the right, Tab or `1`–`3` to switch panels, `r` to reload ([lsvn-1002](https://github.com/paxel/lazy-svn/issues/3)).
+- Files panel with the status of every changed or unversioned file; the main pane shows the coloured diff of the selected file, or the content of an unversioned one ([lsvn-1003](https://github.com/paxel/lazy-svn/issues/4)).
 
 ---
 

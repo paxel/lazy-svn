@@ -46,3 +46,26 @@ fn reads_status_info_and_log() {
 
     assert!(svn.diff("a.txt").unwrap().contains("+b"));
 }
+
+#[test]
+fn the_files_panel_lists_changes_and_shows_their_diff() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "b\n");
+    f.write("z.txt", "unversioned content\n");
+
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    assert_eq!(app.files.len(), 2);
+    assert!(app.main.iter().any(|l| l == "+b"));
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(
+        ratatui::crossterm::event::KeyCode::Char('j'),
+    ));
+    assert_eq!(app.main, vec!["unversioned content".to_string()]);
+}
