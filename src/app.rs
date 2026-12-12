@@ -1,6 +1,6 @@
 //! The state of the terminal UI and what each key does to it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -125,6 +125,8 @@ pub struct App {
     pub log_done: bool,
     /// What the main pane shows for the selection: a diff, or a revision's details.
     pub main: Vec<String>,
+    /// What the main pane showed for each file, kept until a reload or a change.
+    file_views: HashMap<String, Vec<String>>,
     pub main_scroll: u16,
     /// The main pane has the keys: `j`/`k` scroll it, Esc or `h` go back to the panel.
     pub main_focused: bool,
@@ -154,6 +156,7 @@ impl App {
             log_loading: None,
             log_done: false,
             main: Vec::new(),
+            file_views: HashMap::new(),
             main_scroll: 0,
             main_focused: false,
             areas: Areas::default(),
@@ -164,6 +167,7 @@ impl App {
 
     /// Reads the working copy again.
     pub fn reload(&mut self) {
+        self.file_views.clear();
         match self.svn.info() {
             Ok(info) => self.info = Some(info),
             Err(e) => self.message = Some(e.to_string()),
@@ -317,6 +321,9 @@ impl App {
         let Some(file) = self.selected_file().cloned() else {
             return vec!["No changes.".to_string()];
         };
+        if let Some(view) = self.file_views.get(&file.path) {
+            return view.clone();
+        }
         let text = match file.item {
             Item::Unversioned => {
                 let path = self.svn.dir().join(&file.path);
@@ -331,7 +338,11 @@ impl App {
             _ => self.svn.diff(&file.path).map_err(|e| e.to_string()),
         };
         match text {
-            Ok(text) => text.lines().map(str::to_string).collect(),
+            Ok(text) => {
+                let view: Vec<String> = text.lines().map(str::to_string).collect();
+                self.file_views.insert(file.path, view.clone());
+                view
+            }
             Err(e) => {
                 self.message = Some(e);
                 Vec::new()
@@ -1193,6 +1204,41 @@ pub(crate) mod tests {
         app.focus = Panel::Info;
         app.handle_key(key(KeyCode::Char('/')));
         assert!(!app.filtering);
+    }
+
+    #[test]
+    fn a_file_is_read_once_until_the_next_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("new.txt"), "first\n").unwrap();
+        let mut app = App::new(Svn::new(dir.path()));
+        app.files = vec![FileStatus {
+            path: "new.txt".into(),
+            item: Item::Unversioned,
+        }];
+        app.show_selected();
+        assert_eq!(app.main, vec!["first"]);
+        std::fs::write(dir.path().join("new.txt"), "second\n").unwrap();
+        app.show_selected();
+        assert_eq!(app.main, vec!["first"]);
+        app.reload();
+        app.files = vec![FileStatus {
+            path: "new.txt".into(),
+            item: Item::Unversioned,
+        }];
+        app.show_selected();
+        assert_eq!(app.main, vec!["second"]);
+    }
+
+    #[test]
+    fn a_failed_diff_is_not_kept() {
+        let mut app = app();
+        app.files = vec![FileStatus {
+            path: "a.txt".into(),
+            item: Item::Modified,
+        }];
+        app.show_selected();
+        assert!(app.message.is_some());
+        assert!(app.file_views.is_empty());
     }
 
     #[test]
