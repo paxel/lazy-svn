@@ -1,0 +1,4 @@
+# The compiler every build uses, here and in CI (rustup reads this file).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

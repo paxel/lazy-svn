@@ -1,0 +1,21 @@
+[package]
+name = "lazy-svn"
+version = "0.1.0"
+edition = "2024"
+description = "A lazygit-style terminal UI for Subversion"
+license = "MIT"
+repository = "https://github.com/paxel/lazy-svn"
+readme = "README.md"
+keywords = ["svn", "subversion", "tui", "terminal"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "lazysvn"
+path = "src/main.rs"
+
+[dependencies]
+ratatui = "0.30"
+
+[profile.release]
+strip = true
+lto = true
