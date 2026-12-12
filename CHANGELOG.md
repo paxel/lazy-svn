@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Files panel with the status of every changed or unversioned file; the main pane shows the coloured diff of the selected file, or the content of an unversioned one ([lsvn-1003](https://github.com/paxel/lazy-svn/issues/4)).
 - Log panel with the history of the checked-out path, read 100 revisions at a time as you scroll; the main pane shows the selected revision's message and changed paths ([lsvn-1004](https://github.com/paxel/lazy-svn/issues/5)).
 - Commit from the UI: Space marks files, `c` opens a popup for the message, and the commit takes the marked files (adding unversioned ones first) or every change when nothing is marked ([lsvn-1005](https://github.com/paxel/lazy-svn/issues/6)).
+- Add (`a`), delete (`d`) and revert (`x`, after a confirmation) the marked files or the selected one, and update the working copy (`u`) ([lsvn-1006](https://github.com/paxel/lazy-svn/issues/7)).
 
 ---
 

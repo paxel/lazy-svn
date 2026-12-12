@@ -72,3 +72,51 @@ fn commits_every_change_when_nothing_is_marked() {
     assert_eq!(app.message, None);
     assert!(app.files.is_empty());
 }
+
+#[test]
+fn adds_deletes_reverts_and_updates() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("keep.txt", "k\n");
+    f.write("gone.txt", "g\n");
+    f.svn(&["add", "-q", "keep.txt", "gone.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add files"]);
+    f.write("keep.txt", "changed\n");
+    f.write("new.txt", "n\n");
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+
+    select(&mut app, "new.txt");
+    press(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.message, None);
+    select(&mut app, "keep.txt");
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("keep.txt")).unwrap(),
+        "k\n"
+    );
+
+    // gone.txt is unchanged, so it is not listed; mark it by path.
+    app.marks.insert("gone.txt".into());
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.message, None);
+
+    let got: Vec<(String, char)> = app
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), f.item.letter()))
+        .collect();
+    assert_eq!(got, vec![("gone.txt".into(), 'D'), ("new.txt".into(), 'A')]);
+
+    let other = f.second_checkout_after_commit("other.txt");
+    assert!(other.exists());
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(app.message, None);
+    assert!(f.wc.join("other.txt").exists());
+}

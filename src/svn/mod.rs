@@ -97,6 +97,21 @@ impl Svn {
         self.run(&with_paths(&["add", "--"], paths))
     }
 
+    /// Schedules versioned paths for deletion and removes them from disk.
+    pub fn delete(&self, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["delete", "--"], paths))
+    }
+
+    /// Undoes the local changes of `paths`, including everything below a directory.
+    pub fn revert(&self, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["revert", "--depth", "infinity", "--"], paths))
+    }
+
+    /// Brings the whole working copy up to the newest revision. Conflicts are postponed.
+    pub fn update(&self) -> Result<String> {
+        self.run(&["update"])
+    }
+
     /// Commits `paths`, or every change of the working copy when `paths` is empty.
     pub fn commit(&self, message: &str, paths: &[String]) -> Result<String> {
         self.run(&with_paths(&["commit", "-m", message, "--"], paths))

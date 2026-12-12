@@ -43,6 +43,19 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
         .areas(area);
     frame.render_widget(Clear, area);
     match popup {
+        Popup::ConfirmRevert { paths } => {
+            let mut lines = vec![
+                Line::from("Throw away the local changes of:"),
+                Line::raw(""),
+            ];
+            lines.extend(paths.iter().map(|p| Line::raw(format!("  {p}"))));
+            lines.push(Line::raw(""));
+            lines.push(Line::from("y: revert   any other key: cancel"));
+            let block = Block::bordered()
+                .title(" Revert ")
+                .border_style(Style::new().fg(Color::Red));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Commit { message } => {
             let scope = if app.marks.is_empty() {
                 " Commit all changes ".to_string()

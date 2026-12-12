@@ -54,6 +54,8 @@ impl Panel {
 pub enum Popup {
     /// The commit message being typed.
     Commit { message: String },
+    /// Asks before `svn revert` throws local changes away.
+    ConfirmRevert { paths: Vec<String> },
 }
 
 pub struct App {
@@ -300,6 +302,12 @@ impl App {
                 }
                 self.popup = Some(Popup::Commit { message });
             }
+            Popup::ConfirmRevert { paths } => {
+                if key.code == KeyCode::Char('y') {
+                    let result = self.svn.revert(&paths);
+                    self.after_change(result);
+                }
+            }
         }
     }
 
@@ -318,13 +326,55 @@ impl App {
             self.svn.add(&unversioned)
         }
         .and_then(|_| self.svn.commit(message, &marked));
-        match result {
-            Ok(_) => self.marks.clear(),
-            Err(e) => self.message = Some(e.to_string()),
+        if result.is_ok() {
+            self.marks.clear();
         }
-        let error = self.message.take();
+        self.after_change(result);
+    }
+
+    /// Reloads after a change, keeping the change's error over any reload error.
+    fn after_change<T>(&mut self, result: crate::svn::Result<T>) {
+        let error = result.err().map(|e| e.to_string());
         self.reload();
-        self.message = error.or(self.message.take());
+        if error.is_some() {
+            self.message = error;
+        }
+    }
+
+    /// The marked files, or the selected file when nothing is marked.
+    fn targets(&self) -> Vec<String> {
+        if self.marks.is_empty() {
+            self.selected_file()
+                .map(|f| f.path.clone())
+                .into_iter()
+                .collect()
+        } else {
+            self.marks.iter().cloned().collect()
+        }
+    }
+
+    fn on_targets(&mut self, action: fn(&Svn, &[String]) -> crate::svn::Result<String>) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let paths = self.targets();
+        if paths.is_empty() {
+            return;
+        }
+        let result = action(&self.svn, &paths);
+        self.after_change(result);
+    }
+
+    fn ask_revert(&mut self) {
+        let paths = self.targets();
+        if self.focus == Panel::Files && !paths.is_empty() {
+            self.popup = Some(Popup::ConfirmRevert { paths });
+        }
+    }
+
+    fn update(&mut self) {
+        let result = self.svn.update();
+        self.after_change(result);
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
@@ -343,6 +393,10 @@ impl App {
             KeyCode::Char('3') => self.focus(Panel::Log),
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('a') => self.on_targets(Svn::add),
+            KeyCode::Char('d') => self.on_targets(Svn::delete),
+            KeyCode::Char('x') => self.ask_revert(),
+            KeyCode::Char('u') => self.update(),
             KeyCode::Char('c') => {
                 self.popup = Some(Popup::Commit {
                     message: String::new(),
@@ -358,15 +412,21 @@ impl App {
 
     /// The keys of the focused panel, for the status line.
     pub fn key_help(&self) -> &'static str {
-        if let Some(Popup::Commit { .. }) = self.popup {
-            return "Enter: commit  Alt-Enter: new line  Esc: cancel";
+        match self.popup {
+            Some(Popup::Commit { .. }) => {
+                return "Enter: commit  Alt-Enter: new line  Esc: cancel";
+            }
+            Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
+            None => {}
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  j/k: select  PgUp/PgDn: scroll  Tab/1-3: panel  r: reload  q: quit"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  u: update  Tab/1-3: panel  q: quit"
             }
-            Panel::Log => "j/k: select  PgUp/PgDn: scroll  Tab/1-3: panel  r: reload  q: quit",
-            Panel::Info => "Tab/1-3: panel  r: reload  q: quit",
+            Panel::Log => {
+                "j/k: select  PgUp/PgDn: scroll  u: update  Tab/1-3: panel  r: reload  q: quit"
+            }
+            Panel::Info => "u: update  Tab/1-3: panel  r: reload  q: quit",
         }
     }
 }
@@ -525,6 +585,31 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert!(app.popup.is_some());
         assert_eq!(app.message.as_deref(), Some("Type a commit message first."));
+    }
+
+    #[test]
+    fn revert_asks_first_for_the_marked_files() {
+        let mut app = app();
+        files(&mut app);
+        app.marks.insert("b".into());
+        app.marks.insert("c".into());
+        app.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::ConfirmRevert {
+                paths: vec!["b".into(), "c".into()]
+            })
+        );
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn without_marks_the_selected_file_is_the_target() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.targets(), vec!["b".to_string()]);
     }
 
     #[test]

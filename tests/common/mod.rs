@@ -60,4 +60,24 @@ impl Fixture {
     pub fn svn(&self, args: &[&str]) {
         run(&self.wc, "svn", args);
     }
+
+    /// Commits a new file `name` from a second checkout, so this one is out of date.
+    /// Returns the file's path in the second checkout.
+    pub fn second_checkout_after_commit(&self, name: &str) -> PathBuf {
+        let other = self._dir.path().join("other-wc");
+        run(
+            self._dir.path(),
+            "svn",
+            &["checkout", "-q", &self.url, other.to_str().unwrap()],
+        );
+        let file = other.join(name);
+        std::fs::write(&file, "from elsewhere\n").unwrap();
+        run(&other, "svn", &["add", "-q", name]);
+        run(
+            &other,
+            "svn",
+            &["commit", "-q", "-m", "Commit from elsewhere"],
+        );
+        file
+    }
 }
