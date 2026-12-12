@@ -43,6 +43,8 @@ fn reads_status_info_and_log() {
         older.iter().map(|e| e.revision).collect::<Vec<_>>(),
         vec![1]
     );
+    // Below the path's first revision there is nothing more, and that is no error.
+    assert!(svn.log(&info.url, Some(1), 100).unwrap().is_empty());
 
     assert!(svn.diff("a.txt").unwrap().contains("+b"));
 }

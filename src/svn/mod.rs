@@ -56,6 +56,9 @@ impl SvnError {
     }
 }
 
+/// svn's error for a path that did not exist in the revision asked for.
+const NO_LOCATION: &str = "E195012";
+
 pub type Result<T> = std::result::Result<T, SvnError>;
 
 /// A Subversion working copy, driven through the `svn` command.
@@ -147,7 +150,16 @@ impl Svn {
             args.push(range);
         }
         args.push(url);
-        xml::parse_log(&self.run(&args)?)
+        match self.run(&args) {
+            Ok(text) => xml::parse_log(&text),
+            // Below the oldest revision the path did not exist yet: the log is complete.
+            Err(SvnError::Failed { stderr, .. })
+                if below.is_some() && stderr.contains(NO_LOCATION) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Every log entry of `url` newer than `revision`, newest first. `revision` must be
