@@ -83,6 +83,14 @@ pub fn editor_command(editor: Option<String>, visual: Option<String>) -> Vec<Str
     }
 }
 
+/// Whether a revision's message, author or number (`r123`) contains `needle`,
+/// which is lower case.
+fn entry_matches(entry: &LogEntry, needle: &str) -> bool {
+    entry.message.to_lowercase().contains(needle)
+        || entry.author.to_lowercase().contains(needle)
+        || format!("r{}", entry.revision).contains(needle)
+}
+
 fn control(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
 }
@@ -105,6 +113,12 @@ pub struct App {
     pub external: Option<External>,
     pub log: Vec<LogEntry>,
     pub log_selected: usize,
+    /// Text the Files list is filtered by, ignoring case; empty shows every file.
+    pub files_filter: String,
+    /// Text the Log is filtered by: message, author or revision, ignoring case.
+    pub log_filter: String,
+    /// The focused list's filter is being typed: every key goes to it.
+    pub filtering: bool,
     /// The page of log entries being read in the background.
     log_loading: Option<Receiver<LogPage>>,
     /// The last page was shorter than a full one: there is no older history.
@@ -134,6 +148,9 @@ impl App {
             external: None,
             log: Vec::new(),
             log_selected: 0,
+            files_filter: String::new(),
+            log_filter: String::new(),
+            filtering: false,
             log_loading: None,
             log_done: false,
             main: Vec::new(),
@@ -155,7 +172,8 @@ impl App {
             Ok(files) => self.files = files,
             Err(e) => self.message = Some(e.to_string()),
         }
-        self.file_selected = self.file_selected.min(self.files.len().saturating_sub(1));
+        let shown = self.visible_files().len();
+        self.file_selected = self.file_selected.min(shown.saturating_sub(1));
         let files = &self.files;
         self.marks.retain(|m| files.iter().any(|f| &f.path == m));
         self.log.clear();
@@ -231,8 +249,19 @@ impl App {
         }
     }
 
+    /// The positions in `log` of the revisions the Log filter lets through.
+    pub fn visible_log(&self) -> Vec<usize> {
+        let needle = self.log_filter.to_lowercase();
+        (0..self.log.len())
+            .filter(|&i| self.log.get(i).is_some_and(|e| entry_matches(e, &needle)))
+            .collect()
+    }
+
     pub fn selected_log_entry(&self) -> Option<&LogEntry> {
-        self.log.get(self.log_selected)
+        let visible = self.visible_log();
+        visible
+            .get(self.log_selected)
+            .and_then(|&i| self.log.get(i))
     }
 
     fn log_view(&self) -> Vec<String> {
@@ -255,8 +284,23 @@ impl App {
         lines
     }
 
+    /// The positions in `files` of the files the Files filter lets through.
+    pub fn visible_files(&self) -> Vec<usize> {
+        let needle = self.files_filter.to_lowercase();
+        (0..self.files.len())
+            .filter(|&i| {
+                self.files
+                    .get(i)
+                    .is_some_and(|f| f.path.to_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
     pub fn selected_file(&self) -> Option<&FileStatus> {
-        self.files.get(self.file_selected)
+        let visible = self.visible_files();
+        visible
+            .get(self.file_selected)
+            .and_then(|&i| self.files.get(i))
     }
 
     /// Fills the main pane for the focused panel's selection.
@@ -298,8 +342,8 @@ impl App {
     /// The selected row of the focused list and its number of rows.
     fn selection(&self) -> Option<(usize, usize)> {
         match self.focus {
-            Panel::Files => Some((self.file_selected, self.files.len())),
-            Panel::Log => Some((self.log_selected, self.log.len())),
+            Panel::Files => Some((self.file_selected, self.visible_files().len())),
+            Panel::Log => Some((self.log_selected, self.visible_log().len())),
             Panel::Info => None,
         }
     }
@@ -534,6 +578,10 @@ impl App {
             self.handle_popup_key(popup, key);
             return;
         }
+        if self.filtering {
+            self.handle_filter_key(key);
+            return;
+        }
         if self.main_focused && self.handle_main_key(key) {
             return;
         }
@@ -562,12 +610,57 @@ impl App {
                 })
             }
             KeyCode::Enter | KeyCode::Char('l') => self.main_focused = true,
+            KeyCode::Char('/') => self.filtering = self.filter_mut().is_some(),
+            KeyCode::Esc => self.set_filter(String::new()),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(true),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(false),
             KeyCode::PageDown => self.main_scroll = self.main_scroll.saturating_add(10),
             KeyCode::PageUp => self.main_scroll = self.main_scroll.saturating_sub(10),
             _ => {}
         }
+    }
+
+    /// The filter of the focused list; the working copy panel has none.
+    fn filter_mut(&mut self) -> Option<&mut String> {
+        match self.focus {
+            Panel::Files => Some(&mut self.files_filter),
+            Panel::Log => Some(&mut self.log_filter),
+            Panel::Info => None,
+        }
+    }
+
+    /// Filters the focused list by `text` and selects its first row.
+    fn set_filter(&mut self, text: String) {
+        let Some(filter) = self.filter_mut() else {
+            return;
+        };
+        if *filter == text {
+            return;
+        }
+        *filter = text;
+        match self.focus {
+            Panel::Files => self.file_selected = 0,
+            Panel::Log => self.log_selected = 0,
+            Panel::Info => {}
+        }
+        self.show_selected();
+    }
+
+    fn handle_filter_key(&mut self, key: KeyEvent) {
+        let mut text = self.filter_mut().cloned().unwrap_or_default();
+        match key.code {
+            KeyCode::Esc => {
+                self.filtering = false;
+                text.clear();
+            }
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c) => text.push(c),
+            _ => {}
+        }
+        self.set_filter(text);
     }
 
     /// The keys of the focused main pane. Returns whether the key was one of them.
@@ -601,15 +694,18 @@ impl App {
             }
             None => {}
         }
+        if self.filtering {
+            return "type to filter  Enter: keep the filter  Esc: clear it";
+        }
         if self.main_focused {
             return "j/k: scroll  PgUp/PgDn: page  Esc/h: back to the panel  q: quit";
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  Enter: diff  q: quit"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  /: filter  q: quit"
             }
             Panel::Log => {
-                "j/k: select  Enter: details  u: update  Tab/1-3: panel  r: reload  q: quit"
+                "j/k: select  Enter: details  /: filter  u: update  Tab/1-3: panel  q: quit"
             }
             Panel::Info => "u: update  Tab/1-3: panel  r: reload  q: quit",
         }
@@ -1001,6 +1097,102 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('G')));
         assert_eq!(app.log_selected, LOG_PAGE as usize - 1);
         assert!(app.log_is_loading());
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn slash_filters_the_files_by_path_ignoring_case() {
+        let mut app = app();
+        app.files = ["src/Main.rs", "README.md", "src/lib.rs"]
+            .iter()
+            .map(|p| FileStatus {
+                path: p.to_string(),
+                item: Item::Modified,
+            })
+            .collect();
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.filtering);
+        type_text(&mut app, "SRC/jq");
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.files_filter, "SRC/");
+        assert!(!app.quit);
+        assert_eq!(app.visible_files(), vec![0, 2]);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.filtering);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(
+            app.selected_file().map(|f| f.path.as_str()),
+            Some("src/lib.rs")
+        );
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.targets(), vec!["src/lib.rs".to_string()]);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.files_filter, "");
+        assert_eq!(app.visible_files().len(), 3);
+        assert_eq!(app.file_selected, 0);
+    }
+
+    #[test]
+    fn esc_while_typing_clears_the_filter() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "b");
+        assert_eq!(app.visible_files(), vec![1]);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.filtering);
+        assert_eq!(app.visible_files().len(), 3);
+    }
+
+    #[test]
+    fn the_log_filter_matches_message_author_and_revision() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        let mut bob = entry(12);
+        bob.author = "Bob".into();
+        bob.message = "Fix the parser".into();
+        app.add_log_page(Ok(vec![entry(30), bob, entry(7)]));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "bob");
+        assert_eq!(app.visible_log(), vec![1]);
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(12));
+        assert_eq!(
+            app.main.first().map(String::as_str),
+            Some("r12 | Bob | 2026-12-12T13:41:45.991512Z")
+        );
+        app.set_filter("PARSER".into());
+        assert_eq!(app.visible_log(), vec![1]);
+        app.set_filter("r7".into());
+        assert_eq!(app.visible_log(), vec![2]);
+        app.set_filter("change".into());
+        assert_eq!(app.visible_log(), vec![0, 2]);
+    }
+
+    #[test]
+    fn esc_in_the_main_pane_goes_back_before_clearing_the_filter() {
+        let mut app = app();
+        files(&mut app);
+        app.files_filter = "a".into();
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.main_focused);
+        assert_eq!(app.files_filter, "a");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.files_filter, "");
+    }
+
+    #[test]
+    fn the_working_copy_panel_has_no_filter() {
+        let mut app = app();
+        app.focus = Panel::Info;
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(!app.filtering);
     }
 
     #[test]

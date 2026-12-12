@@ -117,7 +117,18 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Panel::Files => 2,
         Panel::Log => 3,
     };
-    let block = Block::bordered().title(format!(" [{number}] {} ", panel.title()));
+    let filter = match panel {
+        Panel::Files => app.files_filter.as_str(),
+        Panel::Log => app.log_filter.as_str(),
+        Panel::Info => "",
+    };
+    let typing = app.filtering && app.focus == panel;
+    let title = match (filter.is_empty(), typing) {
+        (_, true) => format!(" [{number}] {} /{filter}▏ ", panel.title()),
+        (false, false) => format!(" [{number}] {} /{filter} ", panel.title()),
+        (true, false) => format!(" [{number}] {} ", panel.title()),
+    };
+    let block = Block::bordered().title(title);
     if app.focus == panel && !app.main_focused {
         block.border_style(focused_style())
     } else {
@@ -159,9 +170,10 @@ fn item_color(item: &Item) -> Color {
 }
 
 fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .files
+    let visible = app.visible_files();
+    let items: Vec<ListItem> = visible
         .iter()
+        .filter_map(|&i| app.files.get(i))
         .map(|file| {
             ListItem::new(Line::from(vec![
                 Span::styled(
@@ -180,7 +192,7 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
             ]))
         })
         .collect();
-    let selected = (!app.files.is_empty()).then_some(app.file_selected);
+    let selected = (!visible.is_empty()).then_some(app.file_selected);
     let mut state = ListState::default().with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Files))
@@ -208,9 +220,10 @@ fn diff_line(line: &str) -> Line<'static> {
 }
 
 fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
-    let mut items: Vec<ListItem> = app
-        .log
+    let visible = app.visible_log();
+    let mut items: Vec<ListItem> = visible
         .iter()
+        .filter_map(|&i| app.log.get(i))
         .map(|entry| {
             let date = entry.date.get(..10).unwrap_or(&entry.date);
             let subject = entry.message.lines().next().unwrap_or_default();
@@ -231,7 +244,7 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Gray),
         )));
     }
-    let selected = (!app.log.is_empty()).then_some(app.log_selected);
+    let selected = (!visible.is_empty()).then_some(app.log_selected);
     let mut state = ListState::default().with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Log))
@@ -376,6 +389,27 @@ pub(crate) mod tests {
         assert_eq!(areas.log.bottom(), 29);
         assert_eq!(areas.main, Rect::new(35, 0, 65, 29));
         assert_eq!(areas.status, Rect::new(0, 29, 100, 1));
+    }
+
+    #[test]
+    fn the_filter_shows_in_the_title_and_hides_rows() {
+        let mut app = app();
+        app.files = ["a.txt", "b.txt"]
+            .iter()
+            .map(|p| crate::svn::FileStatus {
+                path: p.to_string(),
+                item: Item::Modified,
+            })
+            .collect();
+        app.files_filter = "b".into();
+        let screen = render(&app);
+        assert!(screen.contains("[2] Files /b "));
+        assert!(screen.contains("b.txt"));
+        assert!(!screen.contains("a.txt"));
+        app.filtering = true;
+        let screen = render(&app);
+        assert!(screen.contains("[2] Files /b▏"));
+        assert!(screen.contains("Esc: clear it"));
     }
 
     #[test]
