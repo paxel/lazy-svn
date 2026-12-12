@@ -80,11 +80,6 @@ impl Svn {
         self
     }
 
-    /// The svn binary this working copy is driven through.
-    pub fn program(&self) -> &Path {
-        &self.program
-    }
-
     pub fn dir(&self) -> &Path {
         &self.dir
     }
