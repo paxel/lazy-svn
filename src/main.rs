@@ -1,6 +1,7 @@
 //! lazysvn: a lazygit-style terminal UI for Subversion.
 
-use std::io;
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
@@ -49,7 +50,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
         if let Some(external) = app.external.take() {
             ratatui::restore();
-            let result = run_external(&external);
+            let result = run_external(&external, app.svn.dir());
             *terminal = ratatui::init();
             app.reload();
             if let Err(e) = result {
@@ -61,12 +62,20 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 }
 
 /// Runs a program on the plain terminal, while the UI is left.
-fn run_external(external: &External) -> io::Result<()> {
+fn run_external(external: &External, dir: &Path) -> io::Result<()> {
     match external {
         External::Edit { path } => {
             let editor = editor_command(std::env::var("EDITOR").ok(), std::env::var("VISUAL").ok());
             let (program, args) = editor.split_first().ok_or(io::ErrorKind::NotFound)?;
             Command::new(program).args(args).arg(path).status()?;
+            Ok(())
+        }
+        External::Interactive { args } => {
+            println!("svn needs a login: running `svn {}`", args.join(" "));
+            let status = Command::new("svn").args(args).current_dir(dir).status()?;
+            print!("\nsvn finished ({status}). Press Enter to return to lazysvn.");
+            io::stdout().flush()?;
+            io::stdin().read_line(&mut String::new())?;
             Ok(())
         }
     }

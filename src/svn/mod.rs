@@ -13,8 +13,8 @@ pub use xml::{ChangedPath, FileStatus, Info, Item, LogEntry};
 pub enum SvnError {
     /// `svn` could not be started, usually because it is not installed.
     Spawn(std::io::Error),
-    /// `svn` ran and failed; `stderr` holds its message.
-    Failed { stderr: String },
+    /// `svn <args>` ran and failed; `stderr` holds its message.
+    Failed { args: Vec<String>, stderr: String },
     /// `svn` answered with XML this program does not understand.
     Parse(String),
 }
@@ -23,13 +23,28 @@ impl fmt::Display for SvnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SvnError::Spawn(e) => write!(f, "cannot run svn: {e}"),
-            SvnError::Failed { stderr } => write!(f, "{}", stderr.trim()),
+            SvnError::Failed { stderr, .. } => write!(f, "{}", stderr.trim()),
             SvnError::Parse(e) => write!(f, "cannot read svn output: {e}"),
         }
     }
 }
 
 impl std::error::Error for SvnError {}
+
+/// svn error codes of a failed login or an untrusted server certificate: authorization
+/// failed, no credentials available, server certificate verification failed.
+const AUTH_ERRORS: [&str; 3] = ["E170001", "E215004", "E230001"];
+
+impl SvnError {
+    /// Whether `svn` failed because it needed to ask for a login or certificate trust,
+    /// which `--non-interactive` forbids.
+    pub fn is_auth(&self) -> bool {
+        match self {
+            SvnError::Failed { stderr, .. } => AUTH_ERRORS.iter().any(|code| stderr.contains(code)),
+            _ => false,
+        }
+    }
+}
 
 pub type Result<T> = std::result::Result<T, SvnError>;
 
@@ -65,6 +80,7 @@ impl Svn {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
             Err(SvnError::Failed {
+                args: args.iter().map(|a| a.to_string()).collect(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             })
         }
@@ -134,4 +150,26 @@ fn with_paths<'a>(args: &[&'a str], paths: &'a [String]) -> Vec<&'a str> {
         .copied()
         .chain(paths.iter().map(String::as_str))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed(stderr: &str) -> SvnError {
+        SvnError::Failed {
+            args: vec!["update".into()],
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn login_and_certificate_failures_are_auth_errors() {
+        assert!(
+            failed("svn: E170013: Unable to connect\nsvn: E215004: No more credentials").is_auth()
+        );
+        assert!(failed("svn: E170001: Authorization failed").is_auth());
+        assert!(failed("svn: E230001: Server SSL certificate verification failed").is_auth());
+        assert!(!failed("svn: E155007: not a working copy").is_auth());
+    }
 }

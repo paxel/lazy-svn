@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Commit from the UI: Space marks files, `c` opens a popup for the message, and the commit takes the marked files (adding unversioned ones first) or every change when nothing is marked ([lsvn-1005](https://github.com/paxel/lazy-svn/issues/6)).
 - Add (`a`), delete (`d`) and revert (`x`, after a confirmation) the marked files or the selected one, and update the working copy (`u`) ([lsvn-1006](https://github.com/paxel/lazy-svn/issues/7)).
 - Resolve a conflicted file with `R`: keep mine, take theirs, or mark it resolved after editing it in `$EDITOR` ([lsvn-1007](https://github.com/paxel/lazy-svn/issues/8)).
+- When the server asks for a login or certificate trust, lazysvn steps aside and runs the `svn` command interactively, then returns ([lsvn-1008](https://github.com/paxel/lazy-svn/issues/9)).
 
 ---
 

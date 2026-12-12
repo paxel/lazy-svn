@@ -6,12 +6,12 @@ use std::thread;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::svn::{FileStatus, Info, Item, LogEntry, Svn};
+use crate::svn::{FileStatus, Info, Item, LogEntry, Svn, SvnError};
 
 /// How many log entries one `svn log` call reads.
 pub const LOG_PAGE: u32 = 100;
 
-type LogPage = Result<Vec<LogEntry>, String>;
+type LogPage = Result<Vec<LogEntry>, SvnError>;
 
 /// The panels of the left column, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,8 @@ pub enum Popup {
 pub enum External {
     /// The user's editor on one file.
     Edit { path: std::path::PathBuf },
+    /// `svn <args>` without `--non-interactive`, so svn can ask for a login.
+    Interactive { args: Vec<String> },
 }
 
 /// The editor command: `$EDITOR`, else `$VISUAL`, else `vi`, split into program and arguments.
@@ -166,7 +168,7 @@ impl App {
         let svn = self.svn.clone();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let page = svn.log(&url, below, LOG_PAGE).map_err(|e| e.to_string());
+            let page = svn.log(&url, below, LOG_PAGE);
             // The receiver is gone when a reload started over; then the page is not needed.
             let _ = sender.send(page);
         });
@@ -181,7 +183,9 @@ impl App {
         let page = match receiver.try_recv() {
             Ok(page) => page,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("the log reader stopped".to_string()),
+            Err(TryRecvError::Disconnected) => {
+                Err(SvnError::Parse("the log reader stopped".into()))
+            }
         };
         self.log_loading = None;
         self.add_log_page(page);
@@ -194,9 +198,18 @@ impl App {
                 self.log_done = entries.len() < LOG_PAGE as usize;
                 self.log.extend(entries);
             }
+            Err(e) if e.is_auth() => {
+                // Let svn ask for the login once; the reload after it reads the log again.
+                self.log_done = true;
+                if let Some(info) = &self.info {
+                    self.external = Some(External::Interactive {
+                        args: vec!["info".into(), info.url.clone()],
+                    });
+                }
+            }
             Err(e) => {
                 self.log_done = true;
-                self.message = Some(e);
+                self.message = Some(e.to_string());
             }
         }
         if self.focus == Panel::Log {
@@ -380,8 +393,17 @@ impl App {
     }
 
     /// Reloads after a change, keeping the change's error over any reload error.
+    /// A change that failed on the login is run again interactively instead.
     fn after_change<T>(&mut self, result: crate::svn::Result<T>) {
-        let error = result.err().map(|e| e.to_string());
+        let error_is_auth = result.as_ref().is_err_and(SvnError::is_auth);
+        let error = match result {
+            Ok(_) => None,
+            Err(SvnError::Failed { args, .. }) if error_is_auth => {
+                self.external = Some(External::Interactive { args });
+                None
+            }
+            Err(e) => Some(e.to_string()),
+        };
         self.reload();
         if error.is_some() {
             self.message = error;
@@ -604,9 +626,13 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_page_shows_the_error_and_stops_paging() {
         let mut app = app();
-        app.add_log_page(Err("svn: E170013: no server".into()));
+        app.add_log_page(Err(SvnError::Failed {
+            args: vec!["log".into()],
+            stderr: "svn: E170013: no server".into(),
+        }));
         assert!(app.log_done);
         assert_eq!(app.message.as_deref(), Some("svn: E170013: no server"));
+        assert_eq!(app.external, None);
     }
 
     #[test]
@@ -717,6 +743,50 @@ pub(crate) mod tests {
             vec!["vim"]
         );
         assert_eq!(editor_command(None, None), vec!["vi"]);
+    }
+
+    fn auth_error(args: &[&str]) -> SvnError {
+        SvnError::Failed {
+            args: args.iter().map(|a| a.to_string()).collect(),
+            stderr: "svn: E215004: No more credentials or we tried too many times.".into(),
+        }
+    }
+
+    #[test]
+    fn a_change_that_needs_a_login_is_run_again_interactively() {
+        let mut app = app();
+        app.after_change::<String>(Err(auth_error(&["commit", "-m", "msg", "--", "a"])));
+        assert_eq!(
+            app.external,
+            Some(External::Interactive {
+                args: vec![
+                    "commit".into(),
+                    "-m".into(),
+                    "msg".into(),
+                    "--".into(),
+                    "a".into()
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn a_log_that_needs_a_login_stores_it_with_svn_info() {
+        let mut app = app();
+        app.info = Some(Info {
+            url: "https://svn.example/trunk".into(),
+            relative_url: "^/trunk".into(),
+            root: "https://svn.example".into(),
+            revision: 1,
+        });
+        app.add_log_page(Err(auth_error(&["log"])));
+        assert_eq!(
+            app.external,
+            Some(External::Interactive {
+                args: vec!["info".into(), "https://svn.example/trunk".into()]
+            })
+        );
+        assert_eq!(app.message, None);
     }
 
     #[test]
