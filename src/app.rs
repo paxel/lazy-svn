@@ -102,6 +102,8 @@ pub struct App {
     /// What the main pane shows for the selection: a diff, or a revision's details.
     pub main: Vec<String>,
     pub main_scroll: u16,
+    /// The main pane has the keys: `j`/`k` scroll it, Esc or `h` go back to the panel.
+    pub main_focused: bool,
     /// The last error, shown in the status line until the next key.
     pub message: Option<String>,
     pub quit: bool,
@@ -124,6 +126,7 @@ impl App {
             log_done: false,
             main: Vec::new(),
             main_scroll: 0,
+            main_focused: false,
             message: None,
             quit: false,
         }
@@ -302,6 +305,7 @@ impl App {
 
     fn focus(&mut self, panel: Panel) {
         self.focus = panel;
+        self.main_focused = false;
         self.show_selected();
     }
 
@@ -466,6 +470,9 @@ impl App {
             self.handle_popup_key(popup, key);
             return;
         }
+        if self.main_focused && self.handle_main_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
@@ -486,12 +493,28 @@ impl App {
                     message: String::new(),
                 })
             }
+            KeyCode::Enter | KeyCode::Char('l') => self.main_focused = true,
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(true),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(false),
             KeyCode::PageDown => self.main_scroll = self.main_scroll.saturating_add(10),
             KeyCode::PageUp => self.main_scroll = self.main_scroll.saturating_sub(10),
             _ => {}
         }
+    }
+
+    /// The keys of the focused main pane. Returns whether the key was one of them.
+    fn handle_main_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('h') => self.main_focused = false,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.main_scroll = self.main_scroll.saturating_add(1)
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.main_scroll = self.main_scroll.saturating_sub(1)
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// The keys of the focused panel, for the status line.
@@ -506,12 +529,15 @@ impl App {
             }
             None => {}
         }
+        if self.main_focused {
+            return "j/k: scroll  PgUp/PgDn: page  Esc/h: back to the panel  q: quit";
+        }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  u: update  q: quit"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  Enter: diff  q: quit"
             }
             Panel::Log => {
-                "j/k: select  PgUp/PgDn: scroll  u: update  Tab/1-3: panel  r: reload  q: quit"
+                "j/k: select  Enter: details  u: update  Tab/1-3: panel  r: reload  q: quit"
             }
             Panel::Info => "u: update  Tab/1-3: panel  r: reload  q: quit",
         }
@@ -786,6 +812,37 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(app.message, None);
+    }
+
+    #[test]
+    fn enter_focuses_the_main_pane_and_esc_goes_back() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.main_focused);
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.main_scroll, 2);
+        assert_eq!(app.file_selected, 0);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.main_focused);
+        app.handle_key(key(KeyCode::Char('l')));
+        assert!(app.main_focused);
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(!app.main_focused);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.file_selected, 1);
+    }
+
+    #[test]
+    fn switching_panels_leaves_the_main_pane() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Tab));
+        assert!(!app.main_focused);
+        assert_eq!(app.focus, Panel::Log);
     }
 
     #[test]

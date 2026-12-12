@@ -98,11 +98,15 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Panel::Log => 3,
     };
     let block = Block::bordered().title(format!(" [{number}] {} ", panel.title()));
-    if app.focus == panel {
-        block.border_style(Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))
+    if app.focus == panel && !app.main_focused {
+        block.border_style(focused_style())
     } else {
         block
     }
+}
+
+fn focused_style() -> Style {
+    Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
 }
 
 fn draw_info(frame: &mut Frame, app: &App, area: Rect) {
@@ -227,10 +231,15 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
         (Panel::Files, _) => app.main.iter().map(|l| diff_line(l)).collect(),
         _ => app.main.iter().map(|l| Line::raw(l.clone())).collect(),
     };
+    let block = if app.main_focused {
+        Block::bordered().border_style(focused_style())
+    } else {
+        Block::bordered()
+    };
     frame.render_widget(
         Paragraph::new(lines)
             .scroll((app.main_scroll, 0))
-            .block(Block::bordered()),
+            .block(block),
         area,
     );
 }
@@ -321,6 +330,22 @@ pub(crate) mod tests {
         assert_eq!(diff_line("@@ -1 +1 @@").style.fg, Some(Color::Cyan));
         assert_eq!(diff_line("+++ a.txt").style.fg, Some(Color::White));
         assert_eq!(diff_line(" x").style.fg, None);
+    }
+
+    #[test]
+    fn the_focused_main_pane_has_the_green_border() {
+        let mut app = app();
+        let border = |app: &App, x, y| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            terminal.backend().buffer()[(x, y)].fg
+        };
+        assert_eq!(border(&app, 35, 0), Color::Reset);
+        assert_eq!(border(&app, 0, 5), Color::Green);
+        app.main_focused = true;
+        assert_eq!(border(&app, 35, 0), Color::Green);
+        assert_eq!(border(&app, 0, 5), Color::Reset);
+        assert!(render(&app).contains("Esc/h: back to the panel"));
     }
 
     #[test]
