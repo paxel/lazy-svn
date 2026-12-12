@@ -15,3 +15,40 @@
 # license.ignore = true
 # effectiveUntil = 2027-05-14
 # reason = "..."
+
+# Cargo.lock lists every optional dependency of ratatui, whichever features are on. These four
+# come only through ratatui's termwiz backend (ratatui-termwiz -> termwiz), which lazysvn does
+# not enable: `cargo tree --target all` does not show them, they are never compiled and no
+# release archive contains them. Check again when ratatui is updated.
+
+[[PackageOverrides]]
+name = "terminfo"
+ecosystem = "crates.io"
+license.ignore = true
+effectiveUntil = 2027-06-12
+reason = """terminfo is licensed WTFPL. It is in Cargo.lock only as part of ratatui's \
+termwiz backend, which lazysvn does not enable; it is never compiled or shipped."""
+
+[[PackageOverrides]]
+name = "wezterm-bidi"
+ecosystem = "crates.io"
+license.ignore = true
+effectiveUntil = 2027-06-12
+reason = """wezterm-bidi is licensed MIT AND Unicode-DFS-2016. It is in Cargo.lock only as part of ratatui's \
+termwiz backend, which lazysvn does not enable; it is never compiled or shipped."""
+
+[[PackageOverrides]]
+name = "finl_unicode"
+ecosystem = "crates.io"
+license.ignore = true
+effectiveUntil = 2027-06-12
+reason = """finl_unicode is licensed Unicode-DFS-2016 AND (Apache-2.0 OR MIT). It is in Cargo.lock only as part of ratatui's \
+termwiz backend, which lazysvn does not enable; it is never compiled or shipped."""
+
+[[PackageOverrides]]
+name = "ar_archive_writer"
+ecosystem = "crates.io"
+license.ignore = true
+effectiveUntil = 2027-06-12
+reason = """ar_archive_writer is licensed Apache-2.0 WITH LLVM-exception, which osv-scanner does not match against the allowlist entry. It is in Cargo.lock only as part of ratatui's \
+termwiz backend, which lazysvn does not enable; it is never compiled or shipped."""
