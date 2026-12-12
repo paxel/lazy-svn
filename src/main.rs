@@ -25,12 +25,27 @@ struct Cli {
     /// The svn binary to run.
     #[arg(long, value_name = "PATH", default_value = "svn")]
     svn: PathBuf,
+
+    /// Neither read nor write the log stored on disk.
+    #[arg(long)]
+    no_cache: bool,
+}
+
+impl Cli {
+    /// Where the log is stored, unless `--no-cache` is given.
+    fn cache_dir(&self) -> Option<PathBuf> {
+        if self.no_cache {
+            return None;
+        }
+        cache_dir(std::env::consts::OS, |name| std::env::var(name).ok())
+    }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let cache_dir = cli.cache_dir();
     let mut app = App::new(Svn::new(cli.path).with_program(cli.svn));
-    app.cache_dir = cache_dir(std::env::consts::OS, |name| std::env::var(name).ok());
+    app.cache_dir = cache_dir;
     // Refuse to start outside a working copy, before the screen is taken over.
     if let Err(e) = app.svn.info() {
         eprintln!("lazysvn: {e}");
@@ -110,6 +125,18 @@ mod tests {
         let cli = Cli::try_parse_from(["lazysvn", "--svn", "/opt/svn/bin/svn", "wc"]).unwrap();
         assert_eq!(cli.svn, PathBuf::from("/opt/svn/bin/svn"));
         assert_eq!(cli.path, PathBuf::from("wc"));
+    }
+
+    #[test]
+    fn no_cache_turns_the_stored_log_off() {
+        let cli = Cli::try_parse_from(["lazysvn", "--no-cache"]).unwrap();
+        assert_eq!(cli.cache_dir(), None);
+        let cli = Cli::try_parse_from(["lazysvn"]).unwrap();
+        assert!(!cli.no_cache);
+        assert_eq!(
+            cli.cache_dir(),
+            cache_dir(std::env::consts::OS, |name| std::env::var(name).ok())
+        );
     }
 
     #[test]

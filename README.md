@@ -39,6 +39,7 @@ lazysvn path/to/working-copy
 |-------------------|------------------------------------------------------|
 | `[PATH]`          | The working copy; the current directory if left out  |
 | `--svn <PATH>`    | The svn binary to run; `svn` from `PATH` if left out |
+| `--no-cache`      | Neither read nor write the log stored on disk        |
 | `-h`, `--help`    | Print the help                                       |
 | `-V`, `--version` | Print the version                                    |
 
