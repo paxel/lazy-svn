@@ -11,8 +11,11 @@ pub use xml::{ChangedPath, FileStatus, Info, Item, LogEntry, parse_info, parse_l
 /// What went wrong when running `svn`.
 #[derive(Debug)]
 pub enum SvnError {
-    /// `svn` could not be started, usually because it is not installed.
-    Spawn(std::io::Error),
+    /// The svn binary `program` could not be started, usually because it is not installed.
+    Spawn {
+        program: String,
+        error: std::io::Error,
+    },
     /// `svn <args>` ran and failed; `stderr` holds its message.
     Failed { args: Vec<String>, stderr: String },
     /// `svn` answered with XML this program does not understand.
@@ -22,11 +25,14 @@ pub enum SvnError {
 impl fmt::Display for SvnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SvnError::Spawn(e) if e.kind() == std::io::ErrorKind::NotFound => write!(
-                f,
-                "svn is not installed or not on PATH; install Subversion's command-line client"
-            ),
-            SvnError::Spawn(e) => write!(f, "cannot run svn: {e}"),
+            SvnError::Spawn { program, error } if error.kind() == std::io::ErrorKind::NotFound => {
+                write!(
+                    f,
+                    "{program} not found; install Subversion's command-line client, \
+                     or pass its path with --svn"
+                )
+            }
+            SvnError::Spawn { program, error } => write!(f, "cannot run {program}: {error}"),
             SvnError::Failed { stderr, .. } => write!(f, "{}", stderr.trim()),
             SvnError::Parse(e) => write!(f, "cannot read svn output: {e}"),
         }
@@ -56,11 +62,27 @@ pub type Result<T> = std::result::Result<T, SvnError>;
 #[derive(Debug, Clone)]
 pub struct Svn {
     dir: PathBuf,
+    program: PathBuf,
 }
 
 impl Svn {
+    /// The working copy `dir`, driven through `svn` from `PATH`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Svn { dir: dir.into() }
+        Svn {
+            dir: dir.into(),
+            program: PathBuf::from("svn"),
+        }
+    }
+
+    /// Runs `program` instead of `svn` from `PATH`.
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    /// The svn binary this working copy is driven through.
+    pub fn program(&self) -> &Path {
+        &self.program
     }
 
     pub fn dir(&self) -> &Path {
@@ -69,7 +91,7 @@ impl Svn {
 
     /// The command `svn --non-interactive <args>`, run in the working copy.
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new("svn");
+        let mut command = Command::new(&self.program);
         command
             .arg("--non-interactive")
             .args(args)
@@ -79,7 +101,13 @@ impl Svn {
 
     /// Runs `svn --non-interactive <args>` and returns its standard output.
     pub fn run(&self, args: &[&str]) -> Result<String> {
-        let output = self.command(args).output().map_err(SvnError::Spawn)?;
+        let output = self
+            .command(args)
+            .output()
+            .map_err(|error| SvnError::Spawn {
+                program: self.program.display().to_string(),
+                error,
+            })?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
@@ -169,13 +197,20 @@ mod tests {
 
     #[test]
     fn a_missing_svn_says_what_to_install() {
-        let missing = SvnError::Spawn(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let spawn = |kind| SvnError::Spawn {
+            program: "/opt/svn/bin/svn".into(),
+            error: std::io::Error::from(kind),
+        };
         assert_eq!(
-            missing.to_string(),
-            "svn is not installed or not on PATH; install Subversion's command-line client"
+            spawn(std::io::ErrorKind::NotFound).to_string(),
+            "/opt/svn/bin/svn not found; install Subversion's command-line client, \
+             or pass its path with --svn"
         );
-        let denied = SvnError::Spawn(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        assert!(denied.to_string().starts_with("cannot run svn: "));
+        assert!(
+            spawn(std::io::ErrorKind::PermissionDenied)
+                .to_string()
+                .starts_with("cannot run /opt/svn/bin/svn: ")
+        );
     }
 
     #[test]
@@ -186,5 +221,16 @@ mod tests {
         assert!(failed("svn: E170001: Authorization failed").is_auth());
         assert!(failed("svn: E230001: Server SSL certificate verification failed").is_auth());
         assert!(!failed("svn: E155007: not a working copy").is_auth());
+    }
+
+    #[test]
+    fn runs_the_chosen_binary() {
+        let svn = Svn::new("wc").with_program("/opt/svn/bin/svn");
+        assert_eq!(svn.command(&["info"]).get_program(), "/opt/svn/bin/svn");
+        let err = Svn::new(".")
+            .with_program("/nonexistent/svn")
+            .info()
+            .unwrap_err();
+        assert!(err.to_string().starts_with("/nonexistent/svn not found"));
     }
 }

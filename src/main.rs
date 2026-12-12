@@ -1,7 +1,7 @@
 //! lazysvn: a lazygit-style terminal UI for Subversion.
 
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
@@ -19,11 +19,15 @@ struct Cli {
     /// The Subversion working copy.
     #[arg(default_value = ".")]
     path: PathBuf,
+
+    /// The svn binary to run.
+    #[arg(long, value_name = "PATH", default_value = "svn")]
+    svn: PathBuf,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let mut app = App::new(Svn::new(cli.path));
+    let mut app = App::new(Svn::new(cli.path).with_program(cli.svn));
     // Refuse to start outside a working copy, before the screen is taken over.
     if let Err(e) = app.svn.info() {
         eprintln!("lazysvn: {e}");
@@ -60,7 +64,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
         if let Some(external) = app.external.take() {
             ratatui::restore();
-            let result = run_external(&external, app.svn.dir());
+            let result = run_external(&external, &app.svn);
             *terminal = ratatui::init();
             app.reload();
             if let Err(e) = result {
@@ -72,7 +76,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 }
 
 /// Runs a program on the plain terminal, while the UI is left.
-fn run_external(external: &External, dir: &Path) -> io::Result<()> {
+fn run_external(external: &External, svn: &Svn) -> io::Result<()> {
     match external {
         External::Edit { path } => {
             let editor = editor_command(std::env::var("EDITOR").ok(), std::env::var("VISUAL").ok());
@@ -81,8 +85,15 @@ fn run_external(external: &External, dir: &Path) -> io::Result<()> {
             Ok(())
         }
         External::Interactive { args } => {
-            println!("svn needs a login: running `svn {}`", args.join(" "));
-            let status = Command::new("svn").args(args).current_dir(dir).status()?;
+            println!(
+                "svn needs a login: running `{} {}`",
+                svn.program().display(),
+                args.join(" ")
+            );
+            let status = Command::new(svn.program())
+                .args(args)
+                .current_dir(svn.dir())
+                .status()?;
             print!("\nsvn finished ({status}). Press Enter to return to lazysvn.");
             io::stdout().flush()?;
             io::stdin().read_line(&mut String::new())?;
@@ -111,6 +122,17 @@ mod tests {
             Cli::try_parse_from(["lazysvn", "wc"]).unwrap().path,
             PathBuf::from("wc")
         );
+    }
+
+    #[test]
+    fn svn_comes_from_path_unless_given() {
+        assert_eq!(
+            Cli::try_parse_from(["lazysvn"]).unwrap().svn,
+            PathBuf::from("svn")
+        );
+        let cli = Cli::try_parse_from(["lazysvn", "--svn", "/opt/svn/bin/svn", "wc"]).unwrap();
+        assert_eq!(cli.svn, PathBuf::from("/opt/svn/bin/svn"));
+        assert_eq!(cli.path, PathBuf::from("wc"));
     }
 
     #[test]

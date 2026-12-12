@@ -35,11 +35,12 @@ lazysvn path/to/working-copy
 
 ## Options
 
-| Option            | Meaning                                             |
-|-------------------|-----------------------------------------------------|
-| `[PATH]`          | The working copy; the current directory if left out |
-| `-h`, `--help`    | Print the help                                      |
-| `-V`, `--version` | Print the version                                   |
+| Option            | Meaning                                              |
+|-------------------|------------------------------------------------------|
+| `[PATH]`          | The working copy; the current directory if left out  |
+| `--svn <PATH>`    | The svn binary to run; `svn` from `PATH` if left out |
+| `-h`, `--help`    | Print the help                                       |
+| `-V`, `--version` | Print the version                                    |
 
 ## License
 

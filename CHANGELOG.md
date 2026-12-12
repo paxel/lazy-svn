@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - When the server asks for a login or certificate trust, lazysvn steps aside and runs the `svn` command interactively, then returns ([lsvn-1008](https://github.com/paxel/lazy-svn/issues/9)).
 - Install with Homebrew on macOS and Linux, Scoop on Windows, or from the binaries of the GitHub release ([lsvn-1009](https://github.com/paxel/lazy-svn/issues/10)).
 - `lazysvn --help` and `lazysvn --version` ([lsvn-1010](https://github.com/paxel/lazy-svn/issues/12)).
+- `--svn <PATH>` runs a particular svn binary instead of `svn` from `PATH` ([lsvn-1011](https://github.com/paxel/lazy-svn/issues/13)).
 
 ---
 
