@@ -1310,7 +1310,7 @@ pub(crate) mod tests {
         let mut app = app();
         many_files(&mut app, 30);
         app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
-        // The Files panel is 12 rows high: 10 inside the border, half of it 5.
+        // The Files panel is 13 rows high: 11 inside the border, half of it 5.
         app.handle_key(ctrl('d'));
         assert_eq!(app.file_selected, 5);
         app.handle_key(ctrl('d'));
