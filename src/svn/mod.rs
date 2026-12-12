@@ -112,6 +112,12 @@ impl Svn {
         self.run(&["update"])
     }
 
+    /// Marks a conflict of `path` as resolved, keeping the version `accept` names
+    /// (`mine-full`, `theirs-full` or `working`).
+    pub fn resolve(&self, path: &str, accept: &str) -> Result<String> {
+        self.run(&["resolve", "--accept", accept, "--", path])
+    }
+
     /// Commits `paths`, or every change of the working copy when `paths` is empty.
     pub fn commit(&self, message: &str, paths: &[String]) -> Result<String> {
         self.run(&with_paths(&["commit", "-m", message, "--"], paths))

@@ -43,6 +43,22 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
         .areas(area);
     frame.render_widget(Clear, area);
     match popup {
+        Popup::Resolve { path } => {
+            let lines = vec![
+                Line::from(format!("Conflict in {path}")),
+                Line::raw(""),
+                Line::from("m  keep mine (mine-full)"),
+                Line::from("t  take theirs (theirs-full)"),
+                Line::from("r  mark as resolved, as edited (working)"),
+                Line::from("e  edit the file"),
+                Line::raw(""),
+                Line::from("Esc  cancel"),
+            ];
+            let block = Block::bordered()
+                .title(" Resolve ")
+                .border_style(Style::new().fg(Color::Yellow));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::ConfirmRevert { paths } => {
             let mut lines = vec![
                 Line::from("Throw away the local changes of:"),

@@ -1,10 +1,10 @@
 //! lazysvn: a lazygit-style terminal UI for Subversion.
 
 use std::io;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::Duration;
 
-use lazy_svn::app::App;
+use lazy_svn::app::{App, External, editor_command};
 use lazy_svn::svn::Svn;
 use lazy_svn::ui;
 use ratatui::DefaultTerminal;
@@ -47,6 +47,27 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         {
             app.handle_key(key);
         }
+        if let Some(external) = app.external.take() {
+            ratatui::restore();
+            let result = run_external(&external);
+            *terminal = ratatui::init();
+            app.reload();
+            if let Err(e) = result {
+                app.message = Some(e.to_string());
+            }
+        }
     }
     Ok(())
+}
+
+/// Runs a program on the plain terminal, while the UI is left.
+fn run_external(external: &External) -> io::Result<()> {
+    match external {
+        External::Edit { path } => {
+            let editor = editor_command(std::env::var("EDITOR").ok(), std::env::var("VISUAL").ok());
+            let (program, args) = editor.split_first().ok_or(io::ErrorKind::NotFound)?;
+            Command::new(program).args(args).arg(path).status()?;
+            Ok(())
+        }
+    }
 }

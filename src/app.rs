@@ -56,6 +56,30 @@ pub enum Popup {
     Commit { message: String },
     /// Asks before `svn revert` throws local changes away.
     ConfirmRevert { paths: Vec<String> },
+    /// How to resolve the conflict of one file.
+    Resolve { path: String },
+}
+
+/// A program that needs the terminal for itself; the UI is left while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum External {
+    /// The user's editor on one file.
+    Edit { path: std::path::PathBuf },
+}
+
+/// The editor command: `$EDITOR`, else `$VISUAL`, else `vi`, split into program and arguments.
+pub fn editor_command(editor: Option<String>, visual: Option<String>) -> Vec<String> {
+    let words: Vec<String> = [editor, visual]
+        .into_iter()
+        .flatten()
+        .map(|e| e.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .find(|w| !w.is_empty())
+        .unwrap_or_default();
+    if words.is_empty() {
+        vec!["vi".to_string()]
+    } else {
+        words
+    }
 }
 
 pub struct App {
@@ -67,6 +91,8 @@ pub struct App {
     /// Paths marked with Space; a commit takes these, or every change when empty.
     pub marks: BTreeSet<String>,
     pub popup: Option<Popup>,
+    /// A program to run outside the UI, taken by the main loop.
+    pub external: Option<External>,
     pub log: Vec<LogEntry>,
     pub log_selected: usize,
     /// The page of log entries being read in the background.
@@ -91,6 +117,7 @@ impl App {
             file_selected: 0,
             marks: BTreeSet::new(),
             popup: None,
+            external: None,
             log: Vec::new(),
             log_selected: 0,
             log_loading: None,
@@ -302,6 +329,26 @@ impl App {
                 }
                 self.popup = Some(Popup::Commit { message });
             }
+            Popup::Resolve { path } => {
+                let accept = match key.code {
+                    KeyCode::Char('m') => "mine-full",
+                    KeyCode::Char('t') => "theirs-full",
+                    KeyCode::Char('r') => "working",
+                    KeyCode::Char('e') => {
+                        self.external = Some(External::Edit {
+                            path: self.svn.dir().join(&path),
+                        });
+                        return;
+                    }
+                    KeyCode::Esc => return,
+                    _ => {
+                        self.popup = Some(Popup::Resolve { path });
+                        return;
+                    }
+                };
+                let result = self.svn.resolve(&path, accept);
+                self.after_change(result);
+            }
             Popup::ConfirmRevert { paths } => {
                 if key.code == KeyCode::Char('y') {
                     let result = self.svn.revert(&paths);
@@ -372,6 +419,21 @@ impl App {
         }
     }
 
+    fn ask_resolve(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        match self.selected_file() {
+            Some(file) if file.item == Item::Conflicted => {
+                self.popup = Some(Popup::Resolve {
+                    path: file.path.clone(),
+                })
+            }
+            Some(_) => self.message = Some("Only a conflicted file (C) can be resolved.".into()),
+            None => {}
+        }
+    }
+
     fn update(&mut self) {
         let result = self.svn.update();
         self.after_change(result);
@@ -397,6 +459,7 @@ impl App {
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
+            KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
                 self.popup = Some(Popup::Commit {
                     message: String::new(),
@@ -417,11 +480,14 @@ impl App {
                 return "Enter: commit  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
+            Some(Popup::Resolve { .. }) => {
+                return "m: keep mine  t: take theirs  r: mark resolved  e: edit  Esc: cancel";
+            }
             None => {}
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  u: update  Tab/1-3: panel  q: quit"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  u: update  q: quit"
             }
             Panel::Log => {
                 "j/k: select  PgUp/PgDn: scroll  u: update  Tab/1-3: panel  r: reload  q: quit"
@@ -610,6 +676,47 @@ pub(crate) mod tests {
         files(&mut app);
         app.handle_key(key(KeyCode::Char('j')));
         assert_eq!(app.targets(), vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn resolve_opens_only_on_a_conflicted_file() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.popup, None);
+        assert!(app.message.is_some());
+        app.files[0].item = Item::Conflicted;
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.popup, Some(Popup::Resolve { path: "a".into() }));
+    }
+
+    #[test]
+    fn e_in_the_resolve_menu_opens_the_editor() {
+        let mut app = app();
+        app.popup = Some(Popup::Resolve { path: "a".into() });
+        app.handle_key(key(KeyCode::Char('z')));
+        assert!(app.popup.is_some());
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.popup, None);
+        assert_eq!(
+            app.external,
+            Some(External::Edit {
+                path: std::path::Path::new("/nonexistent").join("a")
+            })
+        );
+    }
+
+    #[test]
+    fn the_editor_comes_from_editor_then_visual_then_vi() {
+        assert_eq!(
+            editor_command(Some("code -w".into()), Some("vim".into())),
+            vec!["code", "-w"]
+        );
+        assert_eq!(
+            editor_command(Some(" ".into()), Some("vim".into())),
+            vec!["vim"]
+        );
+        assert_eq!(editor_command(None, None), vec!["vi"]);
     }
 
     #[test]

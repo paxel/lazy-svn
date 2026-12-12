@@ -120,3 +120,36 @@ fn adds_deletes_reverts_and_updates() {
     assert_eq!(app.message, None);
     assert!(f.wc.join("other.txt").exists());
 }
+
+#[test]
+fn resolves_a_conflict_by_taking_theirs() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "base\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let theirs = f.second_checkout_after_commit("unrelated.txt");
+    let other = theirs.parent().unwrap().to_path_buf();
+    std::fs::write(other.join("a.txt"), "theirs\n").unwrap();
+    common::run(&other, "svn", &["commit", "-q", "-m", "Theirs"]);
+    f.write("a.txt", "mine\n");
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('u'));
+    assert_eq!(app.message, None);
+    select(&mut app, "a.txt");
+    assert_eq!(app.files[app.file_selected].item.letter(), 'C');
+
+    press(&mut app, KeyCode::Char('R'));
+    press(&mut app, KeyCode::Char('t'));
+    assert_eq!(app.message, None);
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "theirs\n"
+    );
+    assert!(app.files.iter().all(|f| f.item.letter() != 'C'));
+}
