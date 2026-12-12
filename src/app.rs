@@ -659,6 +659,26 @@ impl App {
         }
     }
 
+    /// Drops the stored log and reads the log from the server again, for revisions
+    /// whose message or author was changed on the server after they were stored.
+    fn read_log_again(&mut self) {
+        if let Some(store) = &self.log_store
+            && let Err(e) = store.clear()
+        {
+            self.message = Some(format!(
+                "cannot delete the stored log {}: {e}",
+                store.file().display()
+            ));
+            return;
+        }
+        self.log.clear();
+        self.log_selected = 0;
+        self.log_done = false;
+        self.log_loading = None;
+        self.load_log_page();
+        self.show_selected();
+    }
+
     fn update(&mut self) {
         let result = self.svn.update();
         self.after_change(result);
@@ -695,6 +715,7 @@ impl App {
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
+            KeyCode::Char('R') if self.focus == Panel::Log => self.read_log_again(),
             KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
                 self.popup = Some(Popup::Commit {
@@ -797,7 +818,7 @@ impl App {
                 "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  /: filter  q: quit"
             }
             Panel::Log => {
-                "j/k: select  Enter: details  /: filter  u: update  Tab/1-3: panel  q: quit"
+                "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
             }
             Panel::Info => "u: update  Tab/1-3: panel  r: reload  q: quit",
         }
@@ -1419,6 +1440,23 @@ pub(crate) mod tests {
         );
         assert!(!app.log_done);
         assert_eq!(app.message.as_deref(), Some("svn: E170013: no server"));
+    }
+
+    #[test]
+    fn shift_r_in_the_log_drops_the_stored_log_and_reads_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(dir.path(), &trunk().uuid, "^/trunk").unwrap();
+        store.append(&[entry(5), entry(4)]).unwrap();
+        let mut app = app();
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.info = Some(trunk());
+        app.reload();
+        app.focus = Panel::Log;
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.popup, None);
+        assert!(app.log.is_empty());
+        assert!(!store.file().exists());
+        assert_eq!(reading(&app), Some(LogRead::Older));
     }
 
     #[test]

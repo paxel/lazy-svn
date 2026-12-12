@@ -82,6 +82,14 @@ impl LogStore {
         Ok(entries.into_values().rev().collect())
     }
 
+    /// Deletes the repository's stored log, of every target.
+    pub fn clear(&self) -> io::Result<()> {
+        match fs::remove_file(&self.file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Adds revisions of this target to the file.
     pub fn append(&self, entries: &[LogEntry]) -> io::Result<()> {
         if entries.is_empty() {
@@ -193,5 +201,8 @@ mod tests {
         assert_eq!(revisions(&trunk), vec![9, 5, 4]);
         assert_eq!(revisions(&branch), vec![6]);
         assert_eq!(trunk.read().unwrap()[1], entry(5));
+        trunk.clear().unwrap();
+        assert_eq!(revisions(&branch), Vec::<u64>::new());
+        trunk.clear().unwrap();
     }
 }
