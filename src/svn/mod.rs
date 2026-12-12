@@ -1,0 +1,99 @@
+//! Runs the `svn` command-line client and reads its `--xml` output.
+
+mod xml;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub use xml::{ChangedPath, FileStatus, Info, Item, LogEntry};
+
+/// What went wrong when running `svn`.
+#[derive(Debug)]
+pub enum SvnError {
+    /// `svn` could not be started, usually because it is not installed.
+    Spawn(std::io::Error),
+    /// `svn` ran and failed; `stderr` holds its message.
+    Failed { stderr: String },
+    /// `svn` answered with XML this program does not understand.
+    Parse(String),
+}
+
+impl fmt::Display for SvnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SvnError::Spawn(e) => write!(f, "cannot run svn: {e}"),
+            SvnError::Failed { stderr } => write!(f, "{}", stderr.trim()),
+            SvnError::Parse(e) => write!(f, "cannot read svn output: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SvnError {}
+
+pub type Result<T> = std::result::Result<T, SvnError>;
+
+/// A Subversion working copy, driven through the `svn` command.
+#[derive(Debug, Clone)]
+pub struct Svn {
+    dir: PathBuf,
+}
+
+impl Svn {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Svn { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The command `svn --non-interactive <args>`, run in the working copy.
+    pub fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("svn");
+        command
+            .arg("--non-interactive")
+            .args(args)
+            .current_dir(&self.dir);
+        command
+    }
+
+    /// Runs `svn --non-interactive <args>` and returns its standard output.
+    pub fn run(&self, args: &[&str]) -> Result<String> {
+        let output = self.command(args).output().map_err(SvnError::Spawn)?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(SvnError::Failed {
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        }
+    }
+
+    pub fn status(&self) -> Result<Vec<FileStatus>> {
+        xml::parse_status(&self.run(&["status", "--xml"])?)
+    }
+
+    pub fn info(&self) -> Result<Info> {
+        xml::parse_info(&self.run(&["info", "--xml"])?)
+    }
+
+    /// Up to `limit` log entries of `url`, newest first, starting below
+    /// revision `below` when given.
+    pub fn log(&self, url: &str, below: Option<u64>, limit: u32) -> Result<Vec<LogEntry>> {
+        let limit = limit.to_string();
+        let range = below.map(|r| format!("{}:0", r.saturating_sub(1)));
+        let mut args = vec!["log", "--xml", "-v", "--limit", &limit];
+        if let Some(range) = &range {
+            args.push("-r");
+            args.push(range);
+        }
+        args.push(url);
+        xml::parse_log(&self.run(&args)?)
+    }
+
+    /// The plain-text diff of one path against its base revision.
+    pub fn diff(&self, path: &str) -> Result<String> {
+        self.run(&["diff", "--", path])
+    }
+}

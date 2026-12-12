@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<info>
+<entry
+   path="."
+   revision="1"
+   kind="dir">
+<url>file:///tmp/repo/trunk</url>
+<relative-url>^/trunk</relative-url>
+<repository>
+<root>file:///tmp/repo</root>
+<uuid>1280617a-0d77-4d1c-9834-544e47f3f0e5</uuid>
+</repository>
+<wc-info>
+<wcroot-abspath>/tmp/wc</wcroot-abspath>
+<schedule>normal</schedule>
+<depth>infinity</depth>
+</wc-info>
+<commit
+   revision="1">
+<author>root</author>
+<date>2026-12-12T13:41:38.510786Z</date>
+</commit>
+</entry>
+</info>

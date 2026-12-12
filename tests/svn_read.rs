@@ -1,0 +1,48 @@
+//! lsvn-1001: status, info and log against a real repository.
+
+mod common;
+
+use common::{Fixture, svn_available};
+use lazy_svn::svn::{Item, Svn};
+
+#[test]
+fn reads_status_info_and_log() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "b\n");
+    f.write("new.txt", "n\n");
+
+    let svn = Svn::new(&f.wc);
+    let status = svn.status().unwrap();
+    let got: Vec<(&str, Item)> = status
+        .iter()
+        .map(|s| (s.path.as_str(), s.item.clone()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![("a.txt", Item::Modified), ("new.txt", Item::Unversioned)]
+    );
+
+    let info = svn.info().unwrap();
+    assert_eq!(info.url, f.url);
+    assert_eq!(info.relative_url, "^/trunk");
+
+    let log = svn.log(&info.url, None, 100).unwrap();
+    let revisions: Vec<u64> = log.iter().map(|e| e.revision).collect();
+    assert_eq!(revisions, vec![2, 1]);
+    assert_eq!(log[0].message, "Add a");
+
+    let older = svn.log(&info.url, Some(2), 100).unwrap();
+    assert_eq!(
+        older.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    assert!(svn.diff("a.txt").unwrap().contains("+b"));
+}

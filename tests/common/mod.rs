@@ -1,0 +1,61 @@
+//! A throwaway Subversion repository and working copy for integration tests.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tempfile::TempDir;
+
+/// Whether `svn` and `svnadmin` can be run here. Tests skip themselves without them.
+pub fn svn_available() -> bool {
+    ["svn", "svnadmin"].iter().all(|tool| {
+        Command::new(tool)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// A repository with a `trunk` and a checkout of it.
+pub struct Fixture {
+    _dir: TempDir,
+    pub url: String,
+    pub wc: PathBuf,
+}
+
+pub fn run(dir: &Path, program: &str, args: &[&str]) {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{program} {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+impl Fixture {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        run(dir.path(), "svnadmin", &["create", repo.to_str().unwrap()]);
+        let url = format!("file://{}/trunk", repo.display());
+        run(dir.path(), "svn", &["mkdir", "-q", "-m", "init", &url]);
+        let wc = dir.path().join("wc");
+        run(
+            dir.path(),
+            "svn",
+            &["checkout", "-q", &url, wc.to_str().unwrap()],
+        );
+        Fixture { _dir: dir, url, wc }
+    }
+
+    pub fn write(&self, name: &str, content: &str) {
+        std::fs::write(self.wc.join(name), content).unwrap();
+    }
+
+    pub fn svn(&self, args: &[&str]) {
+        run(&self.wc, "svn", args);
+    }
+}

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<status>
+<target
+   path=".">
+<entry
+   path="a.txt">
+<wc-status
+   item="conflicted"
+   revision="3"
+   props="none">
+<commit
+   revision="3">
+<author>bob</author>
+<date>2026-12-12T13:41:46.036704Z</date>
+</commit>
+</wc-status>
+</entry>
+<entry
+   path="a.txt.mine">
+<wc-status
+   item="unversioned"
+   props="none">
+</wc-status>
+</entry>
+<entry
+   path="a.txt.r2">
+<wc-status
+   props="none"
+   item="unversioned">
+</wc-status>
+</entry>
+<entry
+   path="a.txt.r3">
+<wc-status
+   item="unversioned"
+   props="none">
+</wc-status>
+</entry>
+</target>
+</status>

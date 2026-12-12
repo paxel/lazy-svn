@@ -1,0 +1,245 @@
+//! Parsers for the `--xml` output of `svn status`, `svn info` and `svn log`.
+
+use roxmltree::{Document, Node};
+
+use super::{Result, SvnError};
+
+/// The state of one entry in `svn status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Modified,
+    Added,
+    Deleted,
+    Replaced,
+    Unversioned,
+    Missing,
+    Conflicted,
+    Obstructed,
+    Other(String),
+}
+
+impl Item {
+    /// The letter `svn status` prints in its first column.
+    pub fn letter(&self) -> char {
+        match self {
+            Item::Modified => 'M',
+            Item::Added => 'A',
+            Item::Deleted => 'D',
+            Item::Replaced => 'R',
+            Item::Unversioned => '?',
+            Item::Missing => '!',
+            Item::Conflicted => 'C',
+            Item::Obstructed => '~',
+            Item::Other(_) => ' ',
+        }
+    }
+}
+
+/// One changed or unversioned path of the working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStatus {
+    pub path: String,
+    pub item: Item,
+}
+
+/// What `svn info` says about the working copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Info {
+    pub url: String,
+    pub relative_url: String,
+    pub root: String,
+    pub revision: u64,
+}
+
+/// One path a revision changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedPath {
+    pub action: String,
+    pub path: String,
+}
+
+/// One revision of `svn log`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub revision: u64,
+    pub author: String,
+    pub date: String,
+    pub message: String,
+    pub paths: Vec<ChangedPath>,
+}
+
+fn document(text: &str) -> Result<Document<'_>> {
+    Document::parse(text).map_err(|e| SvnError::Parse(e.to_string()))
+}
+
+fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    node.children().find(|n| n.has_tag_name(name))
+}
+
+fn child_text(node: Node<'_, '_>, name: &str) -> String {
+    child(node, name)
+        .and_then(|n| n.text())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn revision(node: Node<'_, '_>) -> Result<u64> {
+    node.attribute("revision")
+        .and_then(|r| r.parse().ok())
+        .ok_or_else(|| SvnError::Parse(format!("<{}> without revision", node.tag_name().name())))
+}
+
+pub(super) fn parse_status(text: &str) -> Result<Vec<FileStatus>> {
+    let doc = document(text)?;
+    let mut files = Vec::new();
+    for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
+        let Some(status) = child(entry, "wc-status") else {
+            continue;
+        };
+        let props_modified = matches!(status.attribute("props"), Some("modified" | "conflicted"));
+        let item = match status.attribute("item").unwrap_or_default() {
+            _ if status.attribute("tree-conflicted") == Some("true") => Item::Conflicted,
+            "modified" => Item::Modified,
+            "added" => Item::Added,
+            "deleted" => Item::Deleted,
+            "replaced" => Item::Replaced,
+            "unversioned" => Item::Unversioned,
+            "missing" => Item::Missing,
+            "conflicted" => Item::Conflicted,
+            "obstructed" => Item::Obstructed,
+            _ if status.attribute("props") == Some("conflicted") => Item::Conflicted,
+            "normal" if props_modified => Item::Modified,
+            "normal" | "none" | "external" | "ignored" => continue,
+            other => Item::Other(other.to_string()),
+        };
+        let path = entry.attribute("path").unwrap_or_default().to_string();
+        files.push(FileStatus { path, item });
+    }
+    Ok(files)
+}
+
+pub(super) fn parse_info(text: &str) -> Result<Info> {
+    let doc = document(text)?;
+    let entry = doc
+        .descendants()
+        .find(|n| n.has_tag_name("entry"))
+        .ok_or_else(|| SvnError::Parse("svn info without <entry>".to_string()))?;
+    let root = child(entry, "repository")
+        .map(|r| child_text(r, "root"))
+        .unwrap_or_default();
+    Ok(Info {
+        url: child_text(entry, "url"),
+        relative_url: child_text(entry, "relative-url"),
+        root,
+        revision: revision(entry)?,
+    })
+}
+
+pub(super) fn parse_log(text: &str) -> Result<Vec<LogEntry>> {
+    let doc = document(text)?;
+    doc.descendants()
+        .filter(|n| n.has_tag_name("logentry"))
+        .map(|entry| {
+            let paths = child(entry, "paths")
+                .map(|paths| {
+                    paths
+                        .children()
+                        .filter(|n| n.has_tag_name("path"))
+                        .map(|p| ChangedPath {
+                            action: p.attribute("action").unwrap_or_default().to_string(),
+                            path: p.text().unwrap_or_default().to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(LogEntry {
+                revision: revision(entry)?,
+                author: child_text(entry, "author"),
+                date: child_text(entry, "date"),
+                message: child_text(entry, "msg"),
+                paths,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_lists_changed_and_unversioned_files() {
+        let files = parse_status(include_str!("fixtures/status.xml")).unwrap();
+        let got: Vec<(&str, Item)> = files
+            .iter()
+            .map(|f| (f.path.as_str(), f.item.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a.txt", Item::Modified),
+                ("gone.txt", Item::Deleted),
+                ("new.txt", Item::Added),
+                ("untracked.txt", Item::Unversioned),
+            ]
+        );
+    }
+
+    #[test]
+    fn status_marks_conflicts() {
+        let files = parse_status(include_str!("fixtures/status-conflict.xml")).unwrap();
+        assert_eq!(files[0].path, "a.txt");
+        assert_eq!(files[0].item, Item::Conflicted);
+        assert_eq!(files[0].item.letter(), 'C');
+        assert_eq!(files.len(), 4);
+    }
+
+    #[test]
+    fn status_shows_property_changes_as_modified() {
+        let xml = r#"<status><target path="."><entry path="p"><wc-status item="normal" props="modified" revision="1"/></entry></target></status>"#;
+        let files = parse_status(xml).unwrap();
+        assert_eq!(
+            files,
+            vec![FileStatus {
+                path: "p".into(),
+                item: Item::Modified
+            }]
+        );
+    }
+
+    #[test]
+    fn status_skips_unchanged_entries() {
+        let xml = r#"<status><target path="."><entry path="p"><wc-status item="normal" props="none" revision="1"/></entry></target></status>"#;
+        assert!(parse_status(xml).unwrap().is_empty());
+    }
+
+    #[test]
+    fn info_reads_url_and_revision() {
+        let info = parse_info(include_str!("fixtures/info.xml")).unwrap();
+        assert_eq!(info.url, "file:///tmp/repo/trunk");
+        assert_eq!(info.relative_url, "^/trunk");
+        assert_eq!(info.root, "file:///tmp/repo");
+        assert_eq!(info.revision, 1);
+    }
+
+    #[test]
+    fn log_reads_entries_with_paths() {
+        let log = parse_log(include_str!("fixtures/log.xml")).unwrap();
+        let revisions: Vec<u64> = log.iter().map(|e| e.revision).collect();
+        assert_eq!(revisions, vec![3, 2, 1]);
+        assert_eq!(log[1].author, "alice");
+        assert_eq!(log[1].message, "Add a\n\nwith body");
+        assert_eq!(
+            log[1].paths,
+            vec![ChangedPath {
+                action: "A".into(),
+                path: "/trunk/a.txt".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn broken_xml_is_a_parse_error() {
+        assert!(matches!(parse_log("<log>"), Err(SvnError::Parse(_))));
+    }
+}

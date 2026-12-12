@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - `lazysvn` command that opens a terminal UI for the Subversion working copy in the current directory; `q` quits ([lsvn-1000](https://github.com/paxel/lazy-svn/issues/1)).
+- Reads the working copy through the `svn` command-line client, which must be installed ([lsvn-1001](https://github.com/paxel/lazy-svn/issues/2)).
 
 ---
 

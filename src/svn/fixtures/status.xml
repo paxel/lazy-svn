@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<status>
+<target
+   path=".">
+<entry
+   path="a.txt">
+<wc-status
+   item="modified"
+   revision="2"
+   props="none">
+<commit
+   revision="2">
+<author>alice</author>
+<date>2026-12-12T13:41:38.555112Z</date>
+</commit>
+</wc-status>
+</entry>
+<entry
+   path="gone.txt">
+<wc-status
+   item="deleted"
+   revision="2"
+   props="none">
+<commit
+   revision="2">
+<author>alice</author>
+<date>2026-12-12T13:41:38.555112Z</date>
+</commit>
+</wc-status>
+</entry>
+<entry
+   path="new.txt">
+<wc-status
+   item="added"
+   revision="-1"
+   props="none">
+</wc-status>
+</entry>
+<entry
+   path="untracked.txt">
+<wc-status
+   item="unversioned"
+   props="none">
+</wc-status>
+</entry>
+</target>
+</status>

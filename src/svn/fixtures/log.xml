@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<log>
+<logentry
+   revision="3">
+<author>bob</author>
+<date>2026-12-12T13:41:46.036704Z</date>
+<paths>
+<path
+   prop-mods="false"
+   text-mods="true"
+   kind="file"
+   action="M">/trunk/a.txt</path>
+</paths>
+<msg>Theirs</msg>
+</logentry>
+<logentry
+   revision="2">
+<author>alice</author>
+<date>2026-12-12T13:41:45.991512Z</date>
+<paths>
+<path
+   prop-mods="false"
+   text-mods="true"
+   kind="file"
+   action="A">/trunk/a.txt</path>
+</paths>
+<msg>Add a
+
+with body</msg>
+</logentry>
+<logentry
+   revision="1">
+<author>root</author>
+<date>2026-12-12T13:41:45.924673Z</date>
+<paths>
+<path
+   prop-mods="false"
+   text-mods="false"
+   kind="dir"
+   action="A">/trunk</path>
+</paths>
+<msg>init</msg>
+</logentry>
+</log>
