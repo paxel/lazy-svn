@@ -51,7 +51,7 @@ fn main() -> ExitCode {
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     while !app.quit {
-        terminal.draw(|frame| ui::draw(frame, app))?;
+        app.areas = ui::layout(terminal.draw(|frame| ui::draw(frame, app))?.area);
         // Wake up now and then, so a log page read in the background shows up.
         while !event::poll(Duration::from_millis(100))? {
             if app.tick() {

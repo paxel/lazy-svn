@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - Enter or `l` moves into the main pane, where `j`/`k` scroll the diff or the revision line by line; Esc or `h` goes back ([lsvn-1012](https://github.com/paxel/lazy-svn/issues/14)).
+- `g`/Home and `G`/End jump to the first and last row, Ctrl-d/Ctrl-u move half a page, in the lists and in the main pane ([lsvn-1013](https://github.com/paxel/lazy-svn/issues/15)).
 
 ---
 

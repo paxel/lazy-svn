@@ -7,6 +7,7 @@ use std::thread;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::svn::{FileStatus, Info, Item, LogEntry, Svn, SvnError};
+use crate::ui::Areas;
 
 /// How many log entries one `svn log` call reads.
 pub const LOG_PAGE: u32 = 100;
@@ -82,6 +83,15 @@ pub fn editor_command(editor: Option<String>, visual: Option<String>) -> Vec<Str
     }
 }
 
+fn control(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// Half the rows inside a bordered area of `height`, at least one.
+fn half_page(height: u16) -> usize {
+    (usize::from(height.saturating_sub(2)) / 2).max(1)
+}
+
 pub struct App {
     pub svn: Svn,
     pub focus: Panel,
@@ -104,6 +114,8 @@ pub struct App {
     pub main_scroll: u16,
     /// The main pane has the keys: `j`/`k` scroll it, Esc or `h` go back to the panel.
     pub main_focused: bool,
+    /// Where the panels were drawn last, for half pages and the mouse.
+    pub areas: Areas,
     /// The last error, shown in the status line until the next key.
     pub message: Option<String>,
     pub quit: bool,
@@ -127,6 +139,7 @@ impl App {
             main: Vec::new(),
             main_scroll: 0,
             main_focused: false,
+            areas: Areas::default(),
             message: None,
             quit: false,
         }
@@ -282,25 +295,76 @@ impl App {
         }
     }
 
-    fn move_selection(&mut self, down: bool) {
-        let (selected, len) = match self.focus {
-            Panel::Files => (&mut self.file_selected, self.files.len()),
-            Panel::Log => (&mut self.log_selected, self.log.len()),
-            Panel::Info => return,
+    /// The selected row of the focused list and its number of rows.
+    fn selection(&self) -> Option<(usize, usize)> {
+        match self.focus {
+            Panel::Files => Some((self.file_selected, self.files.len())),
+            Panel::Log => Some((self.log_selected, self.log.len())),
+            Panel::Info => None,
+        }
+    }
+
+    /// Selects row `index` of the focused list, or its last row when there are fewer.
+    /// Reaching the end of the log reads the next page.
+    fn select(&mut self, index: usize) {
+        let Some((_, len)) = self.selection() else {
+            return;
         };
         if len == 0 {
             return;
         }
         let last = len.saturating_sub(1);
-        *selected = if down {
-            selected.saturating_add(1).min(last)
-        } else {
-            selected.saturating_sub(1)
-        };
-        if self.focus == Panel::Log && self.log_selected == last {
-            self.load_log_page();
+        let index = index.min(last);
+        match self.focus {
+            Panel::Files => self.file_selected = index,
+            Panel::Log => {
+                self.log_selected = index;
+                if index == last {
+                    self.load_log_page();
+                }
+            }
+            Panel::Info => {}
         }
         self.show_selected();
+    }
+
+    fn move_selection(&mut self, down: bool) {
+        self.move_by(1, down);
+    }
+
+    fn move_by(&mut self, rows: usize, down: bool) {
+        if let Some((selected, _)) = self.selection() {
+            self.select(if down {
+                selected.saturating_add(rows)
+            } else {
+                selected.saturating_sub(rows)
+            });
+        }
+    }
+
+    /// Half the rows the focused list shows, at least one.
+    fn half_list(&self) -> usize {
+        let area = match self.focus {
+            Panel::Files => self.areas.files,
+            Panel::Log => self.areas.log,
+            Panel::Info => self.areas.info,
+        };
+        half_page(area.height)
+    }
+
+    /// The main pane's last useful scroll position: its last line at the bottom.
+    fn main_end(&self) -> u16 {
+        let shown = usize::from(self.areas.main.height.saturating_sub(2));
+        u16::try_from(self.main.len().saturating_sub(shown)).unwrap_or(u16::MAX)
+    }
+
+    fn scroll_main_by(&mut self, lines: usize, down: bool) {
+        let lines = u16::try_from(lines).unwrap_or(u16::MAX);
+        self.main_scroll = if down {
+            self.main_scroll.saturating_add(lines)
+        } else {
+            self.main_scroll.saturating_sub(lines)
+        };
     }
 
     fn focus(&mut self, panel: Panel) {
@@ -475,13 +539,17 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+            KeyCode::Char('c') if control(key) => self.quit = true,
             KeyCode::Tab => self.focus(self.focus.next()),
             KeyCode::BackTab => self.focus(self.focus.previous()),
             KeyCode::Char('1') => self.focus(Panel::Info),
             KeyCode::Char('2') => self.focus(Panel::Files),
             KeyCode::Char('3') => self.focus(Panel::Log),
             KeyCode::Char('r') => self.reload(),
+            KeyCode::Char('d') if control(key) => self.move_by(self.half_list(), true),
+            KeyCode::Char('u') if control(key) => self.move_by(self.half_list(), false),
+            KeyCode::Char('g') | KeyCode::Home => self.select(0),
+            KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
@@ -506,11 +574,15 @@ impl App {
     fn handle_main_key(&mut self, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Esc | KeyCode::Char('h') => self.main_focused = false,
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.main_scroll = self.main_scroll.saturating_add(1)
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_main_by(1, true),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_main_by(1, false),
+            KeyCode::Char('g') | KeyCode::Home => self.main_scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => self.main_scroll = self.main_end(),
+            KeyCode::Char('d') if control(key) => {
+                self.scroll_main_by(half_page(self.areas.main.height), true)
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.main_scroll = self.main_scroll.saturating_sub(1)
+            KeyCode::Char('u') if control(key) => {
+                self.scroll_main_by(half_page(self.areas.main.height), false)
             }
             _ => return false,
         }
@@ -843,6 +915,92 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Tab));
         assert!(!app.main_focused);
         assert_eq!(app.focus, Panel::Log);
+    }
+
+    fn many_files(app: &mut App, count: usize) {
+        app.files = (0..count)
+            .map(|i| FileStatus {
+                path: format!("f{i}"),
+                item: Item::Unversioned,
+            })
+            .collect();
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn g_and_shift_g_jump_to_the_ends_of_a_list() {
+        let mut app = app();
+        many_files(&mut app, 30);
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.file_selected, 29);
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.file_selected, 0);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.file_selected, 29);
+        app.handle_key(key(KeyCode::Home));
+        assert_eq!(app.file_selected, 0);
+    }
+
+    #[test]
+    fn ctrl_d_and_ctrl_u_move_half_the_list() {
+        let mut app = app();
+        many_files(&mut app, 30);
+        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
+        // The Files panel is 12 rows high: 10 inside the border, half of it 5.
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.file_selected, 5);
+        app.handle_key(ctrl('d'));
+        app.handle_key(ctrl('u'));
+        assert_eq!(app.file_selected, 5);
+        assert!(app.marks.is_empty());
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn half_a_page_is_at_least_one_row() {
+        let mut app = app();
+        many_files(&mut app, 3);
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.file_selected, 1);
+    }
+
+    #[test]
+    fn the_focused_main_pane_jumps_too() {
+        let mut app = app();
+        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
+        app.main = (0..100).map(|i| i.to_string()).collect();
+        app.main_focused = true;
+        app.handle_key(key(KeyCode::Char('G')));
+        // 29 rows high, 27 inside the border: the last line is at the bottom.
+        assert_eq!(app.main_scroll, 73);
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.main_scroll, 0);
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.main_scroll, 13);
+        app.handle_key(ctrl('u'));
+        assert_eq!(app.main_scroll, 0);
+        app.handle_key(key(KeyCode::End));
+        app.handle_key(key(KeyCode::Home));
+        assert_eq!(app.main_scroll, 0);
+    }
+
+    #[test]
+    fn shift_g_in_the_log_reads_the_next_page() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.info = Some(Info {
+            url: "file:///nonexistent".into(),
+            relative_url: "^/".into(),
+            root: "file:///nonexistent".into(),
+            revision: 1,
+        });
+        app.add_log_page(Ok((1..=LOG_PAGE as u64).rev().map(entry).collect()));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.log_selected, LOG_PAGE as usize - 1);
+        assert!(app.log_is_loading());
     }
 
     #[test]

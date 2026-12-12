@@ -9,9 +9,19 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap}
 use crate::app::{App, Panel, Popup};
 use crate::svn::Item;
 
-pub fn draw(frame: &mut Frame, app: &App) {
-    let [body, status] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+/// Where each part of the screen is drawn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Areas {
+    pub info: Rect,
+    pub files: Rect,
+    pub log: Rect,
+    pub main: Rect,
+    pub status: Rect,
+}
+
+/// Splits the screen `area` into the panels, the main pane and the status line.
+pub fn layout(area: Rect) -> Areas {
+    let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let [left, main] =
         Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
     let [info, files, log] = Layout::vertical([
@@ -20,12 +30,22 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Constraint::Percentage(50),
     ])
     .areas(left);
+    Areas {
+        info,
+        files,
+        log,
+        main,
+        status,
+    }
+}
 
-    draw_info(frame, app, info);
-    draw_files(frame, app, files);
-    draw_log(frame, app, log);
-    draw_main(frame, app, main);
-    draw_status(frame, app, status);
+pub fn draw(frame: &mut Frame, app: &App) {
+    let areas = layout(frame.area());
+    draw_info(frame, app, areas.info);
+    draw_files(frame, app, areas.files);
+    draw_log(frame, app, areas.log);
+    draw_main(frame, app, areas.main);
+    draw_status(frame, app, areas.status);
     if let Some(popup) = &app.popup {
         draw_popup(frame, app, popup);
     }
@@ -346,6 +366,16 @@ pub(crate) mod tests {
         assert_eq!(border(&app, 35, 0), Color::Green);
         assert_eq!(border(&app, 0, 5), Color::Reset);
         assert!(render(&app).contains("Esc/h: back to the panel"));
+    }
+
+    #[test]
+    fn the_layout_splits_left_column_and_main_pane() {
+        let areas = layout(Rect::new(0, 0, 100, 30));
+        assert_eq!(areas.info, Rect::new(0, 0, 35, 4));
+        assert_eq!(areas.files.y, 4);
+        assert_eq!(areas.log.bottom(), 29);
+        assert_eq!(areas.main, Rect::new(35, 0, 65, 29));
+        assert_eq!(areas.status, Rect::new(0, 29, 100, 1));
     }
 
     #[test]
