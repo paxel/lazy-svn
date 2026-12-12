@@ -1629,7 +1629,8 @@ pub(crate) mod tests {
         assert_eq!(app.log_search, None);
         assert_eq!(app.log_filter, "");
         assert_eq!(app.log.len(), LOG_PAGE as usize);
-        assert_eq!(app.log_selected, 1);
+        // The selection as it was when the search started; typing had reset it.
+        assert_eq!(app.log_selected, 0);
         assert!(!app.log_done);
     }
 
