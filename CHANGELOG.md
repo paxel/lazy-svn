@@ -18,6 +18,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Mouse support: a click focuses a panel and selects a row, a click on the main pane focuses it, and the wheel scrolls the list or the main pane under the pointer ([lsvn-1016](https://github.com/paxel/lazy-svn/issues/18)).
 - `--no-mouse` leaves the mouse to the terminal, so text can be selected and copied by dragging ([lsvn-1017](https://github.com/paxel/lazy-svn/issues/19)).
 
+### Fixed
+- Scrolling to the end of a log whose length is a multiple of 100 no longer shows svn error E195012 ([lsvn-1019](https://github.com/paxel/lazy-svn/issues/21)).
+
 ---
 
 Historical changes have been moved to [OLDER_CHANGES.md](OLDER_CHANGES.md).
