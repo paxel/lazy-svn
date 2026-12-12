@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Panel, Popup};
+use crate::app::{App, Panel, Popup, inner_rows, list_offset};
 use crate::svn::Item;
 
 /// Where each part of the screen is drawn.
@@ -197,7 +197,10 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     let selected = (!visible.is_empty()).then_some(app.file_selected);
-    let mut state = ListState::default().with_selected(selected);
+    // The same offset the mouse counts rows from.
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.file_selected, inner_rows(area)))
+        .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Files))
         .highlight_style(selection_style());
@@ -249,7 +252,9 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
         )));
     }
     let selected = (!visible.is_empty()).then_some(app.log_selected);
-    let mut state = ListState::default().with_selected(selected);
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.log_selected, inner_rows(area)))
+        .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Log))
         .highlight_style(selection_style());

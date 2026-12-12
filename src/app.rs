@@ -4,7 +4,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 
 use crate::cache::LogStore;
 use crate::svn::{FileStatus, Info, Item, LogEntry, Svn, SvnError};
@@ -109,6 +112,20 @@ fn entry_matches(entry: &LogEntry, needle: &str) -> bool {
         || entry.author.to_lowercase().contains(needle)
         || format!("r{}", entry.revision).contains(needle)
 }
+
+/// The first row a list of `rows` visible rows shows when row `selected` is selected:
+/// the list scrolls only as far as needed to keep the selection at its bottom.
+pub fn list_offset(selected: usize, rows: u16) -> usize {
+    selected.saturating_add(1).saturating_sub(usize::from(rows))
+}
+
+/// The rows inside a bordered area.
+pub fn inner_rows(area: Rect) -> u16 {
+    area.height.saturating_sub(2)
+}
+
+/// How many lines one wheel step scrolls the main pane.
+const WHEEL_LINES: usize = 3;
 
 fn control(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::CONTROL)
@@ -864,6 +881,62 @@ impl App {
         true
     }
 
+    /// A click focuses the panel under the pointer and selects the row clicked; the
+    /// wheel moves the list under the pointer or scrolls the main pane.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.popup.is_some() || self.filtering {
+            return;
+        }
+        let at = Position::new(mouse.column, mouse.row);
+        let areas = self.areas;
+        let panel = [
+            (Panel::Info, areas.info),
+            (Panel::Files, areas.files),
+            (Panel::Log, areas.log),
+        ]
+        .into_iter()
+        .find(|(_, area)| area.contains(at));
+        let on_main = areas.main.contains(at);
+        match (mouse.kind, panel) {
+            (MouseEventKind::Down(MouseButton::Left), Some((panel, area))) => {
+                self.message = None;
+                if self.focus != panel || self.main_focused {
+                    self.focus(panel);
+                }
+                self.click_row(area, at.y);
+            }
+            (MouseEventKind::Down(MouseButton::Left), None) if on_main => {
+                self.message = None;
+                self.main_focused = true;
+            }
+            (MouseEventKind::ScrollDown | MouseEventKind::ScrollUp, Some((panel, _))) => {
+                if self.focus != panel || self.main_focused {
+                    self.focus(panel);
+                }
+                self.move_selection(mouse.kind == MouseEventKind::ScrollDown);
+            }
+            (MouseEventKind::ScrollDown, None) if on_main => self.scroll_main_by(WHEEL_LINES, true),
+            (MouseEventKind::ScrollUp, None) if on_main => self.scroll_main_by(WHEEL_LINES, false),
+            _ => {}
+        }
+    }
+
+    /// Selects the row of the focused list drawn at screen row `y` of `area`.
+    fn click_row(&mut self, area: Rect, y: u16) {
+        let Some((selected, len)) = self.selection() else {
+            return;
+        };
+        let top = area.y.saturating_add(1);
+        if y < top || y >= top.saturating_add(inner_rows(area)) {
+            return;
+        }
+        let row = list_offset(selected, inner_rows(area))
+            .saturating_add(usize::from(y.saturating_sub(top)));
+        if row < len {
+            self.select(row);
+        }
+    }
+
     /// The keys of the focused panel, for the status line.
     pub fn key_help(&self) -> &'static str {
         match self.popup {
@@ -1600,6 +1673,98 @@ pub(crate) mod tests {
         app.search_log("xy".into());
         app.reload();
         assert_eq!(app.log_search, None);
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn click(column: u16, row: u16) -> MouseEvent {
+        mouse(MouseEventKind::Down(MouseButton::Left), column, row)
+    }
+
+    fn screen(app: &mut App) {
+        app.areas = crate::ui::layout(Rect::new(0, 0, 100, 30));
+    }
+
+    #[test]
+    fn a_click_focuses_a_panel_and_selects_the_row() {
+        let mut app = app();
+        screen(&mut app);
+        files(&mut app);
+        app.add_log_page(Ok(vec![entry(3), entry(2), entry(1)]));
+        // The Files panel starts at row 4; its first file is drawn on row 5.
+        app.handle_mouse(click(3, 7));
+        assert_eq!(app.focus, Panel::Files);
+        assert_eq!(app.file_selected, 2);
+        // A click on the border or below the last row changes nothing.
+        app.handle_mouse(click(3, 4));
+        app.handle_mouse(click(3, 9));
+        assert_eq!(app.file_selected, 2);
+        // The Log panel starts at row 16.
+        app.handle_mouse(click(3, 18));
+        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1));
+        app.handle_mouse(click(3, 1));
+        assert_eq!(app.focus, Panel::Info);
+        app.handle_mouse(click(50, 10));
+        assert!(app.main_focused);
+        app.handle_mouse(click(99, 29));
+        assert!(app.main_focused);
+    }
+
+    #[test]
+    fn a_click_counts_rows_from_the_scrolled_list() {
+        let mut app = app();
+        screen(&mut app);
+        many_files(&mut app, 30);
+        app.handle_key(key(KeyCode::Char('G')));
+        // 10 rows shown, the last one selected: the list shows f20 to f29.
+        assert_eq!(
+            list_offset(app.file_selected, inner_rows(app.areas.files)),
+            20
+        );
+        app.handle_mouse(click(3, 5));
+        assert_eq!(app.file_selected, 20);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_list_or_scrolls_the_main_pane() {
+        let mut app = app();
+        screen(&mut app);
+        files(&mut app);
+        app.add_log_page(Ok(vec![entry(3), entry(2), entry(1)]));
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 3, 6));
+        assert_eq!(app.file_selected, 1);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 3, 20));
+        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(app.log_selected, 1);
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 3, 20));
+        assert_eq!(app.log_selected, 0);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 10));
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 10));
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 50, 10));
+        assert_eq!(app.main_scroll, 3);
+        assert!(!app.main_focused);
+    }
+
+    #[test]
+    fn the_mouse_does_nothing_over_a_popup_or_while_typing_a_filter() {
+        let mut app = app();
+        screen(&mut app);
+        files(&mut app);
+        app.popup = Some(Popup::Resolve { path: "a".into() });
+        app.handle_mouse(click(3, 1));
+        assert_eq!(app.focus, Panel::Files);
+        app.popup = None;
+        app.filtering = true;
+        app.handle_mouse(click(3, 1));
+        assert_eq!(app.focus, Panel::Files);
     }
 
     #[test]

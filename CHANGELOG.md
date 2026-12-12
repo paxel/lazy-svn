@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `--no-cache` neither reads nor writes the stored log for that start ([lsvn-1021](https://github.com/paxel/lazy-svn/issues/23)).
 - `R` in the Log panel drops the stored log and reads it again from the server, for log messages edited after the commit ([lsvn-1020](https://github.com/paxel/lazy-svn/issues/22)).
 - Enter in the Log filter searches the whole history on the server (`svn log --search`), and Esc goes back to the log ([lsvn-1015](https://github.com/paxel/lazy-svn/issues/17)).
+- Mouse support: a click focuses a panel and selects a row, a click on the main pane focuses it, and the wheel scrolls the list or the main pane under the pointer ([lsvn-1016](https://github.com/paxel/lazy-svn/issues/18)).
 
 ---
 

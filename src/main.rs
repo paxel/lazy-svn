@@ -12,7 +12,10 @@ use lazy_svn::external;
 use lazy_svn::svn::Svn;
 use lazy_svn::ui;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+};
+use ratatui::crossterm::execute;
 
 /// A lazygit-style terminal UI for Subversion.
 #[derive(Parser)]
@@ -55,7 +58,8 @@ fn main() -> ExitCode {
 
     // ratatui::init installs a panic hook that restores the terminal first.
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, &mut app);
+    let result = mouse(true).and_then(|()| run(&mut terminal, &mut app));
+    let _ = mouse(false);
     ratatui::restore();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -75,16 +79,18 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 terminal.draw(|frame| ui::draw(frame, app))?;
             }
         }
-        if let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            app.handle_key(key);
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+            Event::Mouse(m) => app.handle_mouse(m),
+            _ => {}
         }
         if let Some(external) = app.external.take() {
+            mouse(false)?;
             ratatui::restore();
             let editor = editor_command(std::env::var("EDITOR").ok(), std::env::var("VISUAL").ok());
             let result = external::run(&external, &app.svn, &editor, &mut io::stdin().lock());
             *terminal = ratatui::init();
+            mouse(true)?;
             app.reload();
             if let Err(e) = result {
                 app.message = Some(e.to_string());
@@ -92,6 +98,15 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Lets the terminal report mouse clicks and the wheel, or stops it.
+fn mouse(capture: bool) -> io::Result<()> {
+    if capture {
+        execute!(io::stdout(), EnableMouseCapture)
+    } else {
+        execute!(io::stdout(), DisableMouseCapture)
+    }
 }
 
 #[cfg(test)]
