@@ -127,7 +127,7 @@ fn log_search_finds_old_revisions_on_the_server() {
         return;
     }
     let f = Fixture::new();
-    for (i, message) in ["Add the needle", "Change a", "Change a again"]
+    for (i, message) in ["Add the needle", "Change a", "Change a -again"]
         .iter()
         .enumerate()
     {

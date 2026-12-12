@@ -1624,7 +1624,7 @@ pub(crate) mod tests {
         assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1000));
         app.handle_key(key(KeyCode::Char('G')));
         assert_eq!(app.log_selected, 1);
-        assert_eq!(reading(&app), None);
+        assert!(app.log_done);
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.log_search, None);
         assert_eq!(app.log_filter, "");
