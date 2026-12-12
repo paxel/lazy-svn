@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add (`a`), delete (`d`) and revert (`x`, after a confirmation) the marked files or the selected one, and update the working copy (`u`) ([lsvn-1006](https://github.com/paxel/lazy-svn/issues/7)).
 - Resolve a conflicted file with `R`: keep mine, take theirs, or mark it resolved after editing it in `$EDITOR` ([lsvn-1007](https://github.com/paxel/lazy-svn/issues/8)).
 - When the server asks for a login or certificate trust, lazysvn steps aside and runs the `svn` command interactively, then returns ([lsvn-1008](https://github.com/paxel/lazy-svn/issues/9)).
+- Install with Homebrew on macOS and Linux, Scoop on Windows, or from the binaries of the GitHub release ([lsvn-1009](https://github.com/paxel/lazy-svn/issues/10)).
 
 ---
 

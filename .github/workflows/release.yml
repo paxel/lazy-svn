@@ -1,0 +1,206 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Build jobs run third-party build scripts: they only get a read-only token.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check tag matches Cargo.toml version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          case "$version" in
+            ""|*[!0-9A-Za-z.+-]*) echo "::error::Unexpected version '$version' in Cargo.toml"; exit 1 ;;
+          esac
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Release notes exist
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: packaging/release-notes.sh "$VERSION" > /dev/null
+
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          name="lazysvn-$VERSION-x86_64-linux"
+          mkdir "$name"
+          cp target/x86_64-unknown-linux-gnu/release/lazysvn README.md CHANGELOG.md LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux
+          path: lazysvn-*.tar.gz
+
+  macos:
+    needs: version
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build universal binary
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output lazysvn \
+            target/aarch64-apple-darwin/release/lazysvn \
+            target/x86_64-apple-darwin/release/lazysvn
+
+      - name: Package
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          name="lazysvn-$VERSION-macos-universal"
+          mkdir "$name"
+          cp lazysvn README.md CHANGELOG.md LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-macos
+          path: lazysvn-*.tar.gz
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - name: Build
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $name = "lazysvn-$env:VERSION-x86_64-windows"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/lazysvn.exe, README.md, CHANGELOG.md, LICENSE $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows
+          path: lazysvn-*.zip
+
+  publish:
+    needs: [version, linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: packaging/release-notes.sh "$VERSION" > release-notes.md
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "lazy-svn $VERSION" \
+            --notes-file release-notes.md
+
+  # After the release exists: the formula and the manifest point at its assets.
+  # Needs the repository secret CHANNEL_PAT, a token that may push to
+  # paxel/homebrew-tap and paxel/scoop-bucket.
+  channels:
+    name: Homebrew tap and Scoop bucket
+    needs: [version, publish]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Render the formula and the manifest with the artifacts' checksums
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: packaging/render-channels.sh "$VERSION" dist out
+
+      - name: Push to the tap and the bucket
+        env:
+          GH_TOKEN: ${{ secrets.CHANNEL_PAT }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          git config --global user.name "lazy-svn-release-bot"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/paxel/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp out/lazy-svn-formula.rb tap/Formula/lazy-svn.rb
+          git -C tap add Formula/lazy-svn.rb
+          git -C tap diff --cached --quiet || git -C tap commit -m "lazy-svn $VERSION"
+          git -C tap push
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/paxel/scoop-bucket.git" bucket
+          mkdir -p bucket/bucket
+          cp out/lazy-svn-scoop.json bucket/bucket/lazy-svn.json
+          git -C bucket add bucket/lazy-svn.json
+          git -C bucket diff --cached --quiet || git -C bucket commit -m "lazy-svn $VERSION"
+          git -C bucket push

@@ -8,9 +8,10 @@ A terminal UI for Subversion in the style of lazygit. The command is `lazysvn`.
 
 ## Install
 
-```sh
-cargo install --git https://github.com/paxel/lazy-svn
-```
+- Homebrew (macOS, Linux): `brew install paxel/tap/lazy-svn`
+- Scoop (Windows): `scoop bucket add paxel https://github.com/paxel/scoop-bucket`, then `scoop install paxel/lazy-svn`
+- Binaries: the [GitHub releases](https://github.com/paxel/lazy-svn/releases)
+- From source: `cargo install --git https://github.com/paxel/lazy-svn`
 
 ## Usage
 

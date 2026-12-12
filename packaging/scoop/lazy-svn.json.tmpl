@@ -1,0 +1,15 @@
+{
+    "version": "{{VERSION}}",
+    "description": "Lazygit-style terminal UI for Subversion",
+    "homepage": "https://github.com/paxel/lazy-svn",
+    "license": "MIT",
+    "notes": "lazysvn runs the svn command-line client; install Subversion if it is missing.",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/paxel/lazy-svn/releases/download/v{{VERSION}}/lazysvn-{{VERSION}}-x86_64-windows.zip",
+            "hash": "{{SHA_WINDOWS_X86_64}}",
+            "extract_dir": "lazysvn-{{VERSION}}-x86_64-windows"
+        }
+    },
+    "bin": "lazysvn.exe"
+}
