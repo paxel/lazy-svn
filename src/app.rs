@@ -22,8 +22,6 @@ pub enum Panel {
 }
 
 impl Panel {
-    pub const ALL: [Panel; 3] = [Panel::Info, Panel::Files, Panel::Log];
-
     pub fn title(self) -> &'static str {
         match self {
             Panel::Info => "Working copy",
@@ -32,20 +30,20 @@ impl Panel {
         }
     }
 
-    fn index(self) -> usize {
+    fn next(self) -> Panel {
         match self {
-            Panel::Info => 0,
-            Panel::Files => 1,
-            Panel::Log => 2,
+            Panel::Info => Panel::Files,
+            Panel::Files => Panel::Log,
+            Panel::Log => Panel::Info,
         }
     }
 
-    fn next(self) -> Panel {
-        Panel::ALL[(self.index() + 1) % Panel::ALL.len()]
-    }
-
     fn previous(self) -> Panel {
-        Panel::ALL[(self.index() + Panel::ALL.len() - 1) % Panel::ALL.len()]
+        match self {
+            Panel::Info => Panel::Log,
+            Panel::Files => Panel::Info,
+            Panel::Log => Panel::Files,
+        }
     }
 }
 
@@ -290,12 +288,13 @@ impl App {
         if len == 0 {
             return;
         }
+        let last = len.saturating_sub(1);
         *selected = if down {
-            (*selected + 1).min(len - 1)
+            selected.saturating_add(1).min(last)
         } else {
             selected.saturating_sub(1)
         };
-        if self.focus == Panel::Log && self.log_selected + 1 == self.log.len() {
+        if self.focus == Panel::Log && self.log_selected == last {
             self.load_log_page();
         }
         self.show_selected();

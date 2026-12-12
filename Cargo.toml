@@ -23,3 +23,20 @@ tempfile = "3"
 [profile.release]
 strip = true
 lto = true
+
+# The lint set of the paxel/gates standard: shipped code may not panic.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"
