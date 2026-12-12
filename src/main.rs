@@ -32,6 +32,10 @@ struct Cli {
     /// Neither read nor write the log stored on disk.
     #[arg(long)]
     no_cache: bool,
+
+    /// Leave the mouse to the terminal, for selecting and copying text.
+    #[arg(long)]
+    no_mouse: bool,
 }
 
 impl Cli {
@@ -47,6 +51,7 @@ impl Cli {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let cache_dir = cli.cache_dir();
+    let use_mouse = !cli.no_mouse;
     let mut app = App::new(Svn::new(cli.path).with_program(cli.svn));
     app.cache_dir = cache_dir;
     // Refuse to start outside a working copy, before the screen is taken over.
@@ -58,7 +63,7 @@ fn main() -> ExitCode {
 
     // ratatui::init installs a panic hook that restores the terminal first.
     let mut terminal = ratatui::init();
-    let result = mouse(true).and_then(|()| run(&mut terminal, &mut app));
+    let result = mouse(use_mouse).and_then(|()| run(&mut terminal, &mut app, use_mouse));
     let _ = mouse(false);
     ratatui::restore();
     match result {
@@ -70,7 +75,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+fn run(terminal: &mut DefaultTerminal, app: &mut App, use_mouse: bool) -> io::Result<()> {
     while !app.quit {
         app.areas = ui::layout(terminal.draw(|frame| ui::draw(frame, app))?.area);
         // Wake up now and then, so a log page read in the background shows up.
@@ -90,7 +95,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             let editor = editor_command(std::env::var("EDITOR").ok(), std::env::var("VISUAL").ok());
             let result = external::run(&external, &app.svn, &editor, &mut io::stdin().lock());
             *terminal = ratatui::init();
-            mouse(true)?;
+            mouse(use_mouse)?;
             app.reload();
             if let Err(e) = result {
                 app.message = Some(e.to_string());
@@ -151,6 +156,16 @@ mod tests {
         assert_eq!(
             cli.cache_dir(),
             cache_dir(std::env::consts::OS, |name| std::env::var(name).ok())
+        );
+    }
+
+    #[test]
+    fn the_mouse_is_on_unless_no_mouse_is_given() {
+        assert!(!Cli::try_parse_from(["lazysvn"]).unwrap().no_mouse);
+        assert!(
+            Cli::try_parse_from(["lazysvn", "--no-mouse"])
+                .unwrap()
+                .no_mouse
         );
     }
 
