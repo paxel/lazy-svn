@@ -119,3 +119,34 @@ fn log_since_reads_only_newer_revisions_and_nothing_at_head() {
     );
     assert!(svn.log_since(&info.url, 4).unwrap().is_empty());
 }
+
+#[test]
+fn log_search_finds_old_revisions_on_the_server() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    for (i, message) in ["Add the needle", "Change a", "Change a again"]
+        .iter()
+        .enumerate()
+    {
+        f.write("a.txt", &format!("{i}\n"));
+        if i == 0 {
+            f.svn(&["add", "-q", "a.txt"]);
+        }
+        f.svn(&["commit", "-q", "-m", message]);
+    }
+    let svn = Svn::new(&f.wc);
+    let url = svn.info().unwrap().url;
+    let found = svn.log_search(&url, "needle").unwrap();
+    assert_eq!(
+        found.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        vec![2]
+    );
+    let again = svn.log_search(&url, "-again").unwrap();
+    assert_eq!(
+        again.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        vec![4]
+    );
+}

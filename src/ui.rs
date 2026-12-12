@@ -123,7 +123,11 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Panel::Info => "",
     };
     let typing = app.filtering && app.focus == panel;
+    let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
     let title = match (filter.is_empty(), typing) {
+        _ if search.is_some() && !typing => {
+            format!(" [{number}] {} search: {} ", panel.title(), filter)
+        }
         (_, true) => format!(" [{number}] {} /{filter}▏ ", panel.title()),
         (false, false) => format!(" [{number}] {} /{filter} ", panel.title()),
         (true, false) => format!(" [{number}] {} ", panel.title()),
@@ -411,6 +415,17 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("[2] Files /b▏"));
         assert!(screen.contains("Esc: clear it"));
+    }
+
+    #[test]
+    fn a_server_search_shows_in_the_log_title() {
+        let mut app = app();
+        app.log_filter = "needle".into();
+        app.log_search = Some("needle".into());
+        assert!(render(&app).contains("[3] Log search: needle "));
+        app.focus = Panel::Log;
+        app.filtering = true;
+        assert!(render(&app).contains("Enter: search the whole log on the server"));
     }
 
     #[test]

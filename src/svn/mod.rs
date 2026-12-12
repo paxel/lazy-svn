@@ -161,6 +161,12 @@ impl Svn {
             .collect())
     }
 
+    /// Every log entry of `url` whose author, date, message or changed paths contain
+    /// `text`, searched by the server over the whole history, newest first.
+    pub fn log_search(&self, url: &str, text: &str) -> Result<Vec<LogEntry>> {
+        xml::parse_log(&self.run(&["log", "--xml", "-v", "--search", text, url])?)
+    }
+
     /// Puts unversioned paths under version control.
     pub fn add(&self, paths: &[String]) -> Result<String> {
         self.run(&with_paths(&["add", "--"], paths))

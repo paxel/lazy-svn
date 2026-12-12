@@ -22,6 +22,15 @@ enum LogRead {
     Older,
     /// Every revision newer than the newest stored one, `since`.
     Newer { since: u64 },
+    /// Every revision the server finds for the text of `log_search`.
+    Search,
+}
+
+/// The log as it was before a server search replaced it.
+struct SavedLog {
+    log: Vec<LogEntry>,
+    selected: usize,
+    done: bool,
 }
 
 /// The panels of the left column, top to bottom.
@@ -129,6 +138,10 @@ pub struct App {
     pub log_filter: String,
     /// The focused list's filter is being typed: every key goes to it.
     pub filtering: bool,
+    /// The text the server searched the whole log for; the Log shows its results.
+    pub log_search: Option<String>,
+    /// The log the search results stand in for, shown again when the search ends.
+    saved_log: Option<SavedLog>,
     /// The part of the log being read in the background.
     log_loading: Option<(LogRead, Receiver<LogPage>)>,
     /// Where the log is kept between starts; `None` keeps nothing.
@@ -167,6 +180,8 @@ impl App {
             files_filter: String::new(),
             log_filter: String::new(),
             filtering: false,
+            log_search: None,
+            saved_log: None,
             log_loading: None,
             cache_dir: None,
             log_store: None,
@@ -200,6 +215,8 @@ impl App {
         self.log_selected = 0;
         self.log_done = false;
         self.log_loading = None;
+        self.log_search = None;
+        self.saved_log = None;
         self.log_store = self.open_log_store();
         self.load_stored_log();
         self.show_selected();
@@ -260,12 +277,14 @@ impl App {
             return;
         };
         let below = self.log.last().map(|e| e.revision);
+        let search = self.log_search.clone().unwrap_or_default();
         let svn = self.svn.clone();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let page = match read {
                 LogRead::Older => svn.log(&url, below, LOG_PAGE),
                 LogRead::Newer { since } => svn.log_since(&url, since),
+                LogRead::Search => svn.log_search(&url, &search),
             };
             // The receiver is gone when a reload started over; then the page is not needed.
             let _ = sender.send(page);
@@ -299,6 +318,7 @@ impl App {
                 self.store_log(&entries);
                 self.log.extend(entries);
             }
+            (LogRead::Search, Ok(entries)) => self.log = entries,
             (LogRead::Newer { .. }, Ok(mut entries)) => {
                 self.store_log(&entries);
                 entries.append(&mut self.log);
@@ -323,7 +343,7 @@ impl App {
                 }
             }
             (read, Err(e)) => {
-                if read == LogRead::Older {
+                if !matches!(read, LogRead::Newer { .. }) {
                     self.log_done = true;
                 }
                 self.message = Some(e.to_string());
@@ -336,6 +356,9 @@ impl App {
 
     /// The positions in `log` of the revisions the Log filter lets through.
     pub fn visible_log(&self) -> Vec<usize> {
+        if self.log_search.is_some() {
+            return (0..self.log.len()).collect();
+        }
         let needle = self.log_filter.to_lowercase();
         (0..self.log.len())
             .filter(|&i| self.log.get(i).is_some_and(|e| entry_matches(e, &needle)))
@@ -662,6 +685,8 @@ impl App {
     /// Drops the stored log and reads the log from the server again, for revisions
     /// whose message or author was changed on the server after they were stored.
     fn read_log_again(&mut self) {
+        self.end_search();
+        self.log_filter.clear();
         if let Some(store) = &self.log_store
             && let Err(e) = store.clear()
         {
@@ -750,9 +775,13 @@ impl App {
         if *filter == text {
             return;
         }
+        let cleared = text.is_empty();
         *filter = text;
+        // Clearing the filter after a search goes back to where the log was.
+        let back = self.focus == Panel::Log && self.end_search() && cleared;
         match self.focus {
             Panel::Files => self.file_selected = 0,
+            Panel::Log if back => {}
             Panel::Log => self.log_selected = 0,
             Panel::Info => {}
         }
@@ -766,7 +795,14 @@ impl App {
                 self.filtering = false;
                 text.clear();
             }
-            KeyCode::Enter => self.filtering = false,
+            KeyCode::Enter => {
+                self.filtering = false;
+                if self.focus == Panel::Log && !text.trim().is_empty() {
+                    self.set_filter(text.clone());
+                    self.search_log(text);
+                    return;
+                }
+            }
             KeyCode::Backspace => {
                 text.pop();
             }
@@ -774,6 +810,39 @@ impl App {
             _ => {}
         }
         self.set_filter(text);
+    }
+
+    /// Asks the server for every revision matching `text`; the results replace the
+    /// Log until the filter changes.
+    fn search_log(&mut self, text: String) {
+        self.end_search();
+        self.saved_log = Some(SavedLog {
+            log: std::mem::take(&mut self.log),
+            selected: self.log_selected,
+            done: self.log_done,
+        });
+        self.log_search = Some(text);
+        self.log_selected = 0;
+        // The results come in one piece: there is no next page.
+        self.log_done = true;
+        self.read_log(LogRead::Search);
+        self.show_selected();
+    }
+
+    /// Shows the log again that a search replaced. Returns whether a search ended.
+    fn end_search(&mut self) -> bool {
+        if self.log_search.take().is_none() {
+            return false;
+        }
+        if matches!(self.log_loading, Some((LogRead::Search, _))) {
+            self.log_loading = None;
+        }
+        if let Some(saved) = self.saved_log.take() {
+            self.log = saved.log;
+            self.log_selected = saved.selected;
+            self.log_done = saved.done;
+        }
+        true
     }
 
     /// The keys of the focused main pane. Returns whether the key was one of them.
@@ -806,6 +875,9 @@ impl App {
                 return "m: keep mine  t: take theirs  r: mark resolved  e: edit  Esc: cancel";
             }
             None => {}
+        }
+        if self.filtering && self.focus == Panel::Log {
+            return "type to filter  Enter: search the whole log on the server  Esc: clear it";
         }
         if self.filtering {
             return "type to filter  Enter: keep the filter  Esc: clear it";
@@ -1457,6 +1529,77 @@ pub(crate) mod tests {
         assert!(app.log.is_empty());
         assert!(!store.file().exists());
         assert_eq!(reading(&app), Some(LogRead::Older));
+    }
+
+    #[test]
+    fn enter_in_the_log_filter_searches_the_server_and_esc_comes_back() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Log;
+        app.add_log_page(Ok((1..=LOG_PAGE as u64).rev().map(entry).collect()));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "needle");
+        assert!(app.visible_log().is_empty());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.filtering);
+        assert_eq!(app.log_search.as_deref(), Some("needle"));
+        assert_eq!(reading(&app), Some(LogRead::Search));
+        assert!(app.log.is_empty());
+        app.add_log_result(LogRead::Search, Ok(vec![entry(1000), entry(3)]));
+        assert_eq!(app.visible_log(), vec![0, 1]);
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1000));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.log_selected, 1);
+        assert_eq!(reading(&app), None);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.log_search, None);
+        assert_eq!(app.log_filter, "");
+        assert_eq!(app.log.len(), LOG_PAGE as usize);
+        assert_eq!(app.log_selected, 1);
+        assert!(!app.log_done);
+    }
+
+    #[test]
+    fn search_results_are_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.info = Some(trunk());
+        app.reload();
+        app.focus = Panel::Log;
+        app.log_filter = "x".into();
+        app.search_log("x".into());
+        app.add_log_result(LogRead::Search, Ok(vec![entry(9)]));
+        let store = LogStore::open(dir.path(), &trunk().uuid, "^/trunk").unwrap();
+        assert!(store.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn enter_in_the_files_filter_does_not_search() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "a");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.log_search, None);
+        assert_eq!(app.files_filter, "a");
+    }
+
+    #[test]
+    fn a_new_filter_or_a_reload_ends_the_search() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(2), entry(1)]));
+        app.log_filter = "x".into();
+        app.search_log("x".into());
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "y");
+        assert_eq!(app.log_search, None);
+        assert_eq!(app.log.len(), 2);
+        app.search_log("xy".into());
+        app.reload();
+        assert_eq!(app.log_search, None);
     }
 
     #[test]
