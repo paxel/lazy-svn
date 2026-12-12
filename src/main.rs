@@ -1,19 +1,29 @@
 //! lazysvn: a lazygit-style terminal UI for Subversion.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
 
+use clap::Parser;
 use lazy_svn::app::{App, External, editor_command};
 use lazy_svn::svn::Svn;
 use lazy_svn::ui;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
+/// A lazygit-style terminal UI for Subversion.
+#[derive(Parser)]
+#[command(name = "lazysvn", version, about)]
+struct Cli {
+    /// The Subversion working copy.
+    #[arg(default_value = ".")]
+    path: PathBuf,
+}
+
 fn main() -> ExitCode {
-    let dir = std::env::args().nth(1).unwrap_or_else(|| ".".to_string());
-    let mut app = App::new(Svn::new(dir));
+    let cli = Cli::parse();
+    let mut app = App::new(Svn::new(cli.path));
     // Refuse to start outside a working copy, before the screen is taken over.
     if let Err(e) = app.svn.info() {
         eprintln!("lazysvn: {e}");
@@ -78,5 +88,40 @@ fn run_external(external: &External, dir: &Path) -> io::Result<()> {
             io::stdin().read_line(&mut String::new())?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn the_working_copy_defaults_to_the_current_directory() {
+        assert_eq!(
+            Cli::try_parse_from(["lazysvn"]).unwrap().path,
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            Cli::try_parse_from(["lazysvn", "wc"]).unwrap().path,
+            PathBuf::from("wc")
+        );
+    }
+
+    #[test]
+    fn help_version_and_unknown_flags_do_not_start_the_ui() {
+        use clap::error::ErrorKind;
+        let kind = |args: &[&str]| Cli::try_parse_from(args).err().map(|e| e.kind());
+        assert_eq!(kind(&["lazysvn", "--help"]), Some(ErrorKind::DisplayHelp));
+        assert_eq!(kind(&["lazysvn", "-V"]), Some(ErrorKind::DisplayVersion));
+        assert_eq!(
+            kind(&["lazysvn", "--nope"]),
+            Some(ErrorKind::UnknownArgument)
+        );
     }
 }
