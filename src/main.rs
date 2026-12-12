@@ -1,30 +1,45 @@
 //! lazysvn: a lazygit-style terminal UI for Subversion.
 
 use std::io;
+use std::process::ExitCode;
 
+use lazy_svn::app::App;
+use lazy_svn::svn::Svn;
+use lazy_svn::ui;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
-fn main() -> io::Result<()> {
+fn main() -> ExitCode {
+    let dir = std::env::args().nth(1).unwrap_or_else(|| ".".to_string());
+    let mut app = App::new(Svn::new(dir));
+    // Refuse to start outside a working copy, before the screen is taken over.
+    if let Err(e) = app.svn.info() {
+        eprintln!("lazysvn: {e}");
+        return ExitCode::FAILURE;
+    }
+    app.reload();
+
     // ratatui::init installs a panic hook that restores the terminal first.
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal);
+    let result = run(&mut terminal, &mut app);
     ratatui::restore();
-    result
-}
-
-fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
-    loop {
-        terminal.draw(|frame| {
-            let block = Block::bordered().title(" lazysvn ");
-            frame.render_widget(Paragraph::new("q: quit").block(block), frame.area());
-        })?;
-        if let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-            && key.code == KeyCode::Char('q')
-        {
-            return Ok(());
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("lazysvn: {e}");
+            ExitCode::FAILURE
         }
     }
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    while !app.quit {
+        terminal.draw(|frame| ui::draw(frame, app))?;
+        if let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            app.handle_key(key);
+        }
+    }
+    Ok(())
 }
