@@ -89,7 +89,8 @@ fn revision(node: Node<'_, '_>) -> Result<u64> {
         .ok_or_else(|| SvnError::Parse(format!("<{}> without revision", node.tag_name().name())))
 }
 
-pub(super) fn parse_status(text: &str) -> Result<Vec<FileStatus>> {
+/// Reads `svn status --xml`.
+pub fn parse_status(text: &str) -> Result<Vec<FileStatus>> {
     let doc = document(text)?;
     let mut files = Vec::new();
     for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
@@ -118,7 +119,8 @@ pub(super) fn parse_status(text: &str) -> Result<Vec<FileStatus>> {
     Ok(files)
 }
 
-pub(super) fn parse_info(text: &str) -> Result<Info> {
+/// Reads `svn info --xml`.
+pub fn parse_info(text: &str) -> Result<Info> {
     let doc = document(text)?;
     let entry = doc
         .descendants()
@@ -135,7 +137,8 @@ pub(super) fn parse_info(text: &str) -> Result<Info> {
     })
 }
 
-pub(super) fn parse_log(text: &str) -> Result<Vec<LogEntry>> {
+/// Reads `svn log --xml -v`.
+pub fn parse_log(text: &str) -> Result<Vec<LogEntry>> {
     let doc = document(text)?;
     doc.descendants()
         .filter(|n| n.has_tag_name("logentry"))

@@ -1,0 +1,22 @@
+name: Fuzz
+
+# The repository's fuzz targets, weekly and by hand, from paxel/gates: one for
+# each parser of outside input (the XML of svn status, svn info and svn log).
+# The targets are in fuzz/.
+on:
+  schedule:
+    - cron: "29 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    uses: paxel/gates/.github/workflows/fuzz.yml@a013f8be12f5a9be272ab306b5643f3fb2d7604f # v1.6.2
+    with:
+      stack: rust
+      targets: |
+        svn_info
+        svn_log
+        svn_status

@@ -1,0 +1,57 @@
+# The fuzz targets of lazy-svn, run weekly by .github/workflows/fuzz.yml
+# through cargo-fuzz: one target for each parser of outside input (the XML
+# of svn status, svn info and svn log).
+[package]
+name = "lazy-svn-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lazy-svn = { path = ".." }
+
+# Not part of a workspace of the crate above.
+[workspace]
+members = ["."]
+
+# The lint set of the crate above.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+arithmetic_side_effects = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"
+
+[[bin]]
+name = "svn_status"
+path = "fuzz_targets/svn_status.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "svn_info"
+path = "fuzz_targets/svn_info.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "svn_log"
+path = "fuzz_targets/svn_log.rs"
+test = false
+doc = false
+bench = false

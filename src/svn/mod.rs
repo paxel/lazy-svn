@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub use xml::{ChangedPath, FileStatus, Info, Item, LogEntry};
+pub use xml::{ChangedPath, FileStatus, Info, Item, LogEntry, parse_info, parse_log, parse_status};
 
 /// What went wrong when running `svn`.
 #[derive(Debug)]
