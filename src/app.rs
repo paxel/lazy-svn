@@ -1,5 +1,6 @@
 //! The state of the terminal UI and what each key does to it.
 
+use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -48,12 +49,22 @@ impl Panel {
     }
 }
 
+/// A window over the panels that takes the keys while it is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Popup {
+    /// The commit message being typed.
+    Commit { message: String },
+}
+
 pub struct App {
     pub svn: Svn,
     pub focus: Panel,
     pub info: Option<Info>,
     pub files: Vec<FileStatus>,
     pub file_selected: usize,
+    /// Paths marked with Space; a commit takes these, or every change when empty.
+    pub marks: BTreeSet<String>,
+    pub popup: Option<Popup>,
     pub log: Vec<LogEntry>,
     pub log_selected: usize,
     /// The page of log entries being read in the background.
@@ -76,6 +87,8 @@ impl App {
             info: None,
             files: Vec::new(),
             file_selected: 0,
+            marks: BTreeSet::new(),
+            popup: None,
             log: Vec::new(),
             log_selected: 0,
             log_loading: None,
@@ -98,6 +111,8 @@ impl App {
             Err(e) => self.message = Some(e.to_string()),
         }
         self.file_selected = self.file_selected.min(self.files.len().saturating_sub(1));
+        let files = &self.files;
+        self.marks.retain(|m| files.iter().any(|f| &f.path == m));
         self.log.clear();
         self.log_selected = 0;
         self.log_done = false;
@@ -249,8 +264,75 @@ impl App {
         self.show_selected();
     }
 
+    fn toggle_mark(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        if let Some(path) = self.selected_file().map(|f| f.path.clone())
+            && !self.marks.remove(&path)
+        {
+            self.marks.insert(path);
+        }
+    }
+
+    fn handle_popup_key(&mut self, popup: Popup, key: KeyEvent) {
+        match popup {
+            Popup::Commit { mut message } => {
+                let new_line = key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter if new_line => message.push('\n'),
+                    KeyCode::Enter => {
+                        if message.trim().is_empty() {
+                            self.message = Some("Type a commit message first.".to_string());
+                        } else {
+                            self.commit(&message);
+                            return;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        message.pop();
+                    }
+                    KeyCode::Char(c) => message.push(c),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Commit { message });
+            }
+        }
+    }
+
+    /// Commits the marked files, or every change when nothing is marked.
+    fn commit(&mut self, message: &str) {
+        let marked: Vec<String> = self.marks.iter().cloned().collect();
+        let unversioned: Vec<String> = self
+            .files
+            .iter()
+            .filter(|f| f.item == Item::Unversioned && self.marks.contains(&f.path))
+            .map(|f| f.path.clone())
+            .collect();
+        let result = if unversioned.is_empty() {
+            Ok(String::new())
+        } else {
+            self.svn.add(&unversioned)
+        }
+        .and_then(|_| self.svn.commit(message, &marked));
+        match result {
+            Ok(_) => self.marks.clear(),
+            Err(e) => self.message = Some(e.to_string()),
+        }
+        let error = self.message.take();
+        self.reload();
+        self.message = error.or(self.message.take());
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.message = None;
+        if let Some(popup) = self.popup.take() {
+            self.handle_popup_key(popup, key);
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
@@ -260,6 +342,12 @@ impl App {
             KeyCode::Char('2') => self.focus(Panel::Files),
             KeyCode::Char('3') => self.focus(Panel::Log),
             KeyCode::Char('r') => self.reload(),
+            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('c') => {
+                self.popup = Some(Popup::Commit {
+                    message: String::new(),
+                })
+            }
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(true),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(false),
             KeyCode::PageDown => self.main_scroll = self.main_scroll.saturating_add(10),
@@ -270,9 +358,12 @@ impl App {
 
     /// The keys of the focused panel, for the status line.
     pub fn key_help(&self) -> &'static str {
+        if let Some(Popup::Commit { .. }) = self.popup {
+            return "Enter: commit  Alt-Enter: new line  Esc: cancel";
+        }
         match self.focus {
             Panel::Files => {
-                "j/k: select  PgUp/PgDn: scroll diff  Tab/1-3: panel  r: reload  q: quit"
+                "Space: mark  c: commit  j/k: select  PgUp/PgDn: scroll  Tab/1-3: panel  r: reload  q: quit"
             }
             Panel::Log => "j/k: select  PgUp/PgDn: scroll  Tab/1-3: panel  r: reload  q: quit",
             Panel::Info => "Tab/1-3: panel  r: reload  q: quit",
@@ -390,6 +481,50 @@ pub(crate) mod tests {
         app.add_log_page(Err("svn: E170013: no server".into()));
         assert!(app.log_done);
         assert_eq!(app.message.as_deref(), Some("svn: E170013: no server"));
+    }
+
+    #[test]
+    fn space_toggles_the_mark_of_the_selected_file() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.marks.iter().collect::<Vec<_>>(), vec!["a", "b"]);
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.marks.iter().collect::<Vec<_>>(), vec!["a"]);
+    }
+
+    #[test]
+    fn the_commit_popup_takes_a_multi_line_message() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('c')));
+        for c in "Fix it".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        app.handle_key(key(KeyCode::Char('q')));
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(!app.quit);
+        assert_eq!(
+            app.popup,
+            Some(Popup::Commit {
+                message: "Fix it\nx".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn an_empty_message_is_refused() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.popup.is_some());
+        assert_eq!(app.message.as_deref(), Some("Type a commit message first."));
     }
 
     #[test]

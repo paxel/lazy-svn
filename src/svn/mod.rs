@@ -92,8 +92,25 @@ impl Svn {
         xml::parse_log(&self.run(&args)?)
     }
 
+    /// Puts unversioned paths under version control.
+    pub fn add(&self, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["add", "--"], paths))
+    }
+
+    /// Commits `paths`, or every change of the working copy when `paths` is empty.
+    pub fn commit(&self, message: &str, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["commit", "-m", message, "--"], paths))
+    }
+
     /// The plain-text diff of one path against its base revision.
     pub fn diff(&self, path: &str) -> Result<String> {
         self.run(&["diff", "--", path])
     }
+}
+
+fn with_paths<'a>(args: &[&'a str], paths: &'a [String]) -> Vec<&'a str> {
+    args.iter()
+        .copied()
+        .chain(paths.iter().map(String::as_str))
+        .collect()
 }

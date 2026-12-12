@@ -1,0 +1,74 @@
+//! Changes to the working copy, made through the UI state against a real repository.
+
+mod common;
+
+use common::{Fixture, svn_available};
+use lazy_svn::app::App;
+use lazy_svn::svn::Svn;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::from(code));
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+}
+
+fn select(app: &mut App, path: &str) {
+    app.file_selected = app.files.iter().position(|f| f.path == path).unwrap();
+}
+
+#[test]
+fn commits_only_the_marked_files_and_adds_unversioned_ones() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.write("b.txt", "b\n");
+    f.svn(&["add", "-q", "a.txt", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a and b"]);
+    f.write("a.txt", "a2\n");
+    f.write("b.txt", "b2\n");
+    f.write("new.txt", "n\n");
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    select(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char(' '));
+    select(&mut app, "new.txt");
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('c'));
+    type_text(&mut app, "Change a, add new");
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(app.message, None);
+    assert_eq!(app.popup, None);
+    assert!(app.marks.is_empty());
+    let left: Vec<&str> = app.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(left, vec!["b.txt"]);
+}
+
+#[test]
+fn commits_every_change_when_nothing_is_marked() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('c'));
+    type_text(&mut app, "Add a");
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(app.message, None);
+    assert!(app.files.is_empty());
+}

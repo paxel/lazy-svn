@@ -4,9 +4,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Panel};
+use crate::app::{App, Panel, Popup};
 use crate::svn::Item;
 
 pub fn draw(frame: &mut Frame, app: &App) {
@@ -26,6 +26,40 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_log(frame, app, log);
     draw_main(frame, app, main);
     draw_status(frame, app, status);
+    if let Some(popup) = &app.popup {
+        draw_popup(frame, app, popup);
+    }
+}
+
+fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).min(72);
+    let height = area.height.saturating_sub(2).min(12);
+    let [area] = Layout::horizontal([Constraint::Length(width)])
+        .flex(ratatui::layout::Flex::Center)
+        .areas(area);
+    let [area] = Layout::vertical([Constraint::Length(height)])
+        .flex(ratatui::layout::Flex::Center)
+        .areas(area);
+    frame.render_widget(Clear, area);
+    match popup {
+        Popup::Commit { message } => {
+            let scope = if app.marks.is_empty() {
+                " Commit all changes ".to_string()
+            } else {
+                format!(" Commit {} marked file(s) ", app.marks.len())
+            };
+            let mut text = message.clone();
+            text.push('▏');
+            let block = Block::bordered()
+                .title(scope)
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+                area,
+            );
+        }
+    }
 }
 
 fn panel_block(app: &App, panel: Panel) -> Block<'static> {
@@ -80,6 +114,14 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
                 Span::styled(
                     format!("{} ", file.item.letter()),
                     Style::new().fg(item_color(&file.item)),
+                ),
+                Span::styled(
+                    if app.marks.contains(&file.path) {
+                        "● "
+                    } else {
+                        "  "
+                    },
+                    Style::new().fg(Color::Green),
                 ),
                 Span::raw(file.path.clone()),
             ]))
@@ -222,8 +264,25 @@ pub(crate) mod tests {
         }];
         app.main = vec!["@@ -1 +1 @@".into(), "-old".into(), "+new".into()];
         let screen = render(&app);
-        assert!(screen.contains("M src/a.txt"));
+        assert!(screen.contains("M   src/a.txt"));
         assert!(screen.contains("+new"));
+    }
+
+    #[test]
+    fn marked_files_carry_a_dot_and_the_popup_counts_them() {
+        let mut app = app();
+        app.files = vec![crate::svn::FileStatus {
+            path: "a.txt".into(),
+            item: Item::Added,
+        }];
+        app.marks.insert("a.txt".into());
+        app.popup = Some(Popup::Commit {
+            message: "Add a".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("A ● a.txt"));
+        assert!(screen.contains("Commit 1 marked file(s)"));
+        assert!(screen.contains("Add a▏"));
     }
 
     #[test]

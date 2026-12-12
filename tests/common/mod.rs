@@ -1,4 +1,6 @@
 //! A throwaway Subversion repository and working copy for integration tests.
+// Each test file uses its own part of these helpers.
+#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
