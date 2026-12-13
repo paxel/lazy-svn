@@ -956,3 +956,26 @@ fn the_browser_shows_properties_read_only() {
     assert_eq!(app.external, None);
     assert_eq!(property_names(&app), ["svn:ignore"]);
 }
+
+#[test]
+fn a_checkout_finished_after_a_login_is_switched_to() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("late");
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    // As if svn had asked for the login on the terminal and checked out there.
+    app.checkout_target = Some(target.clone());
+    common::run(
+        elsewhere.path(),
+        "svn",
+        &["checkout", "-q", &f.url, target.to_str().unwrap()],
+    );
+    app.after_external();
+    assert_eq!(app.svn.dir(), target.as_path());
+    assert_eq!(app.checkout_target, None);
+}

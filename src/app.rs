@@ -362,6 +362,9 @@ pub struct App {
     pub external: Option<External>,
     /// The property whose value the editor has open.
     pub property_edit: Option<PropertyEdit>,
+    /// A checkout that svn runs again on the terminal for a login: lazysvn switches to it
+    /// once it is a working copy.
+    pub checkout_target: Option<std::path::PathBuf>,
     pub log: Vec<LogEntry>,
     pub log_selected: usize,
     /// Text the Files list is filtered by, ignoring case; empty shows every file.
@@ -441,6 +444,7 @@ impl App {
             popup: None,
             external: None,
             property_edit: None,
+            checkout_target: None,
             log: Vec::new(),
             log_selected: 0,
             files_filter: String::new(),
@@ -685,7 +689,12 @@ impl App {
         match result {
             Ok(_) if export => self.message = Some(format!("Exported to {target}.")),
             Ok(_) => self.switch_to(path),
-            Err(e) => self.after_change::<String>(Err(e)),
+            Err(e) => {
+                self.after_change::<String>(Err(e));
+                if !export && self.external.is_some() {
+                    self.checkout_target = Some(path);
+                }
+            }
         }
     }
 
@@ -858,6 +867,11 @@ impl App {
     /// After a program outside the UI: sets the property value the editor changed, reads
     /// the working copy again, and shows the properties again.
     pub fn after_external(&mut self) {
+        if let Some(path) = self.checkout_target.take()
+            && path.join(".svn").is_dir()
+        {
+            return self.switch_to(path);
+        }
         let Some(edit) = self.property_edit.take() else {
             return self.reload();
         };

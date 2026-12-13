@@ -1043,6 +1043,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_checkout_popup_shows_its_three_lines() {
+        let mut app = app();
+        app.popup = Some(Popup::Checkout {
+            url: "file:///r/trunk".into(),
+            target: "/home/me/trunk".into(),
+            field: CheckoutField::Kind,
+            export: true,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Check out or export"));
+        assert!(screen.contains("URL:   file:///r/trunk"));
+        assert!(screen.contains("Into:  /home/me/trunk"));
+        assert!(screen.contains("checkout  [export]"));
+    }
+
+    #[test]
     fn the_browser_shows_its_folder_revision_and_path() {
         let mut app = app();
         app.browsing = true;
