@@ -370,7 +370,11 @@ fn item_color(item: &Item) -> Color {
     match item {
         Item::Modified | Item::Replaced => Color::Yellow,
         Item::Added => Color::Green,
-        Item::Deleted | Item::Missing | Item::Conflicted | Item::Obstructed => Color::Red,
+        Item::Deleted
+        | Item::Missing
+        | Item::Conflicted
+        | Item::TreeConflict
+        | Item::Obstructed => Color::Red,
         Item::Unversioned | Item::Other(_) => Color::Gray,
         Item::Normal => Color::Reset,
     }

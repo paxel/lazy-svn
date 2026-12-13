@@ -209,6 +209,16 @@ impl Svn {
         self.run(&["switch", "--", url, "."])
     }
 
+    /// What `svn info` says about a tree conflict of `path`: its description and the two
+    /// sides, or all of `svn info` when it names none.
+    pub fn tree_conflict(&self, path: &str) -> Result<String> {
+        let text = self.run(&["info", "--", path])?;
+        Ok(match text.find("Tree conflict:") {
+            Some(at) => text.get(at..).unwrap_or_default().to_string(),
+            None => text,
+        })
+    }
+
     /// The revisions of the working copy's items; more than one is a mixed-revision
     /// working copy.
     pub fn revisions(&self) -> Result<Vec<u64>> {

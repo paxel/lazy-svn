@@ -1381,6 +1381,10 @@ impl App {
                         .map_err(|e| e.to_string())
                 }
             }
+            Item::TreeConflict => self
+                .svn
+                .tree_conflict(&file.path)
+                .map_err(|e| e.to_string()),
             _ => self.svn.diff(&file.path).map_err(|e| e.to_string()),
         };
         match text {
@@ -1827,6 +1831,12 @@ impl App {
             return;
         }
         match self.selected_file() {
+            // svn's interactive resolver knows the ways out of a tree conflict.
+            Some(file) if file.item == Item::TreeConflict => {
+                self.external = Some(External::Interactive {
+                    args: vec!["resolve".into(), "--".into(), file.path.clone()],
+                })
+            }
             Some(file) if file.item == Item::Conflicted => {
                 self.popup = Some(Popup::Resolve {
                     path: file.path.clone(),
@@ -3914,6 +3924,23 @@ pub(crate) mod tests {
                 Some(crate::merge_tool::HOW_TO_SET_UP)
             );
         }
+    }
+
+    #[test]
+    fn shift_r_on_a_tree_conflict_steps_aside_for_svns_resolver() {
+        let mut app = app();
+        app.files = vec![FileStatus {
+            path: "gone.txt".into(),
+            item: Item::TreeConflict,
+        }];
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.popup, None);
+        assert_eq!(
+            app.external,
+            Some(External::Interactive {
+                args: vec!["resolve".into(), "--".into(), "gone.txt".into()]
+            })
+        );
     }
 
     #[test]
