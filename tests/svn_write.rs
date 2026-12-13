@@ -1120,11 +1120,12 @@ fn v_puts_files_into_a_changelist_and_c_on_its_header_commits_only_it() {
     assert_eq!(
         app.file_rows(),
         vec![
-            lazy_svn::app::FileRow::File(1),
-            lazy_svn::app::FileRow::Changelist("feat".into()),
             lazy_svn::app::FileRow::File(0),
+            lazy_svn::app::FileRow::Changelist("feat".into()),
+            lazy_svn::app::FileRow::File(1),
         ]
     );
+    assert_eq!(app.files[1].path, "a.txt");
     app.file_selected = 1;
     press(&mut app, KeyCode::Char('c'));
     type_text(&mut app, "Change a");
