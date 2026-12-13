@@ -112,6 +112,8 @@ pub enum Pending {
 pub enum Popup {
     /// The commit message being typed.
     Commit { message: String },
+    /// The new log message of a revision being typed.
+    Reword { revision: u64, message: String },
     /// Asks before a change: `y` runs it, any other key cancels.
     Confirm { question: String, action: Pending },
     /// Asks before `svn revert` throws local changes away.
@@ -1136,6 +1138,28 @@ impl App {
                 }
                 Typed::Edited => self.popup = Some(Popup::Rename { from, to }),
             },
+            Popup::Reword {
+                revision,
+                mut message,
+            } => {
+                let new_line = key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter if new_line => message.push('\n'),
+                    KeyCode::Enter if message.trim().is_empty() => {
+                        self.message = Some("Type a log message first.".to_string());
+                    }
+                    KeyCode::Enter => return self.reword(revision, message),
+                    KeyCode::Backspace => {
+                        message.pop();
+                    }
+                    KeyCode::Char(c) => message.push(c),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Reword { revision, message });
+            }
             Popup::Confirm { action, .. } => {
                 if key.code == KeyCode::Char('y') {
                     self.run_pending(action);
@@ -1404,6 +1428,59 @@ impl App {
         });
     }
 
+    /// Opens the reword popup with the selected revision's message filled in.
+    fn ask_reword(&mut self) {
+        if self.focus != Panel::Log || self.log_paths.is_some() {
+            return;
+        }
+        if let Some(entry) = self.selected_log_entry() {
+            self.popup = Some(Popup::Reword {
+                revision: entry.revision,
+                message: entry.message.clone(),
+            });
+        }
+    }
+
+    /// Saves the new message of `revision` on the server, then in every log shown or
+    /// kept, the stored one included.
+    fn reword(&mut self, revision: u64, message: String) {
+        let Some(root) = self.info.as_ref().map(|i| i.root.clone()) else {
+            return;
+        };
+        if let Err(e) = self.svn.set_log_message(revision, &message, &root) {
+            self.message = Some(e.to_string());
+            return;
+        }
+        let saved = [&mut self.saved_log, &mut self.saved_history];
+        let logs =
+            std::iter::once(&mut self.log).chain(saved.into_iter().flatten().map(|s| &mut s.log));
+        for log in logs {
+            for entry in log.iter_mut().filter(|e| e.revision == revision) {
+                entry.message.clone_from(&message);
+            }
+        }
+        // The working copy's own log: the one shown, or the one a history stands in for.
+        let own = match (&self.log_target, &self.saved_history) {
+            (None, _) => &self.log,
+            (Some(_), Some(saved)) => &saved.log,
+            (Some(_), None) => return self.show_selected(),
+        };
+        let changed: Vec<LogEntry> = own
+            .iter()
+            .filter(|e| e.revision == revision)
+            .cloned()
+            .collect();
+        if let Some(store) = &self.log_store
+            && let Err(e) = store.append(&changed)
+        {
+            self.message = Some(format!(
+                "cannot store the log in {}: {e}",
+                store.file().display()
+            ));
+        }
+        self.show_selected();
+    }
+
     fn cleanup(&mut self) {
         let result = self.svn.cleanup();
         self.after_change(result);
@@ -1452,6 +1529,7 @@ impl App {
             KeyCode::Char('W') => self.mark_base(),
             KeyCode::Char('U') => self.ask_update_to(),
             KeyCode::Char('t') => self.ask_undo(),
+            KeyCode::Char('w') => self.ask_reword(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
@@ -1675,6 +1753,9 @@ impl App {
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
             Some(Popup::Confirm { .. }) => return "y: yes  any other key: cancel",
+            Some(Popup::Reword { .. }) => {
+                return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
+            }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
             Some(Popup::Switch { .. }) => {
@@ -1702,7 +1783,7 @@ impl App {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
             }
             Panel::Log => {
-                "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  R: read again"
+                "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
             }
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
@@ -2989,6 +3070,48 @@ pub(crate) mod tests {
             Some(Popup::Confirm { action: Pending::Undo { source, target, .. }, .. })
                 if source == "file:///nonexistent/trunk/a.txt@5" && target == "a.txt"
         ));
+    }
+
+    #[test]
+    fn w_opens_the_reword_popup_with_the_message() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(5)]));
+        app.handle_key(key(KeyCode::Char('w')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Reword {
+                revision: 5,
+                message: "Change 5\n\nbody".into()
+            })
+        );
+        for _ in 0.."Change 5\n\nbody".len() {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a log message first."));
+        app.handle_key(key(KeyCode::Char('q')));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(!app.quit);
+        assert!(matches!(&app.popup, Some(Popup::Reword { message, .. }) if message == "q\n"));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn a_saved_message_replaces_the_shown_and_the_stored_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(Svn::new(".").with_program("true"));
+        app.info = Some(trunk());
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.log_store = app.open_log_store();
+        app.add_log_page(Ok(vec![entry(5), entry(4)]));
+        app.reword(4, "Better".into());
+        assert_eq!(app.message, None);
+        assert_eq!(app.log[1].message, "Better");
+        let stored = app.log_store.as_ref().unwrap().read().unwrap();
+        assert_eq!(stored[1].message, "Better");
+        assert_eq!(stored.len(), 2);
     }
 
     #[test]

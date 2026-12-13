@@ -155,6 +155,17 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Reword { revision, message } => {
+            let mut text = message.clone();
+            text.push('▏');
+            let block = Block::bordered()
+                .title(format!(" Log message of r{revision} "))
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+                area,
+            );
+        }
         Popup::Confirm { question, .. } => {
             let lines = vec![
                 Line::from(question.clone()),
@@ -715,6 +726,18 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("Update a.txt to r3?"));
         assert!(screen.contains("y: yes"));
+    }
+
+    #[test]
+    fn the_reword_popup_names_the_revision() {
+        let mut app = app();
+        app.popup = Some(Popup::Reword {
+            revision: 9,
+            message: "Fix typo".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Log message of r9"));
+        assert!(screen.contains("Fix typo▏"));
     }
 
     #[test]

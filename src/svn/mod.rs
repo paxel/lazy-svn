@@ -63,6 +63,9 @@ impl SvnError {
 /// svn's warning for a property that is not set.
 const NO_PROPERTY: &str = "W200017";
 
+/// svn's error when the repository has no `pre-revprop-change` hook.
+const NO_REVPROP_HOOK: &str = "E165006";
+
 /// svn's error for a path that did not exist in the revision asked for.
 const NO_LOCATION: &str = "E195012";
 
@@ -309,6 +312,32 @@ impl Svn {
     pub fn reverse_merge(&self, revision: u64, source: &str, target: &str) -> Result<String> {
         let change = format!("-{revision}");
         self.run(&["merge", "-c", &change, "--", source, target])
+    }
+
+    /// Replaces the log message of `revision` in the repository of `url`.
+    pub fn set_log_message(&self, revision: u64, message: &str, url: &str) -> Result<String> {
+        let revision = revision.to_string();
+        let args = [
+            "propset",
+            "--revprop",
+            "-r",
+            &revision,
+            "--",
+            "svn:log",
+            message,
+            url,
+        ];
+        match self.run(&args) {
+            Err(SvnError::Failed { args, stderr }) if stderr.contains(NO_REVPROP_HOOK) => {
+                Err(SvnError::Failed {
+                    args,
+                    stderr: "The repository refuses to change log messages: it needs a \
+                             pre-revprop-change hook."
+                        .to_string(),
+                })
+            }
+            other => other,
+        }
     }
 
     /// Removes stale working-copy locks and finishes interrupted operations.
