@@ -115,6 +115,14 @@ pub enum Pending {
     },
 }
 
+/// The line of the new branch or tag popup that takes the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyField {
+    Name,
+    Message,
+    Source,
+}
+
 /// A window over the panels that takes the keys while it is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
@@ -122,6 +130,17 @@ pub enum Popup {
     Commit { message: String },
     /// The new log message of a revision being typed.
     Reword { revision: u64, message: String },
+    /// A new branch or tag: its name, the log message and where it is copied from.
+    NewCopy {
+        tab: BranchTab,
+        name: String,
+        message: String,
+        field: CopyField,
+        /// The revision selected in the Log, which can be copied instead of HEAD.
+        selected: Option<u64>,
+        /// Copy `selected` instead of HEAD.
+        from_selected: bool,
+    },
     /// Asks before a change: `y` runs it, any other key cancels.
     Confirm { question: String, action: Pending },
     /// Asks before `svn revert` throws local changes away.
@@ -642,6 +661,40 @@ impl App {
             ),
             action: Pending::Switch { url },
         });
+    }
+
+    /// Opens the popup for a new branch or tag, of the tab the Branches panel shows.
+    fn ask_new_copy(&mut self) {
+        if self.focus != Panel::Branches || self.branch_root.is_none() {
+            return;
+        }
+        self.popup = Some(Popup::NewCopy {
+            tab: self.branch_tab,
+            name: String::new(),
+            message: String::new(),
+            field: CopyField::Name,
+            selected: self.selected_log_entry().map(|e| e.revision),
+            from_selected: false,
+        });
+    }
+
+    /// Copies the working copy's URL, at HEAD or at `revision`, to a new branch or tag
+    /// `name` on the server. The working copy switches to a new branch, never to a tag.
+    fn create_copy(&mut self, tab: BranchTab, name: &str, message: &str, revision: Option<u64>) {
+        let (Some(root), Some(url)) = (&self.branch_root, self.info.as_ref().map(|i| &i.url))
+        else {
+            return;
+        };
+        let from = match revision {
+            Some(revision) => format!("{url}@{revision}"),
+            None => url.clone(),
+        };
+        let to = crate::branches::url_of(root, tab, name);
+        let mut result = self.svn.copy_url(&from, &to, message);
+        if result.is_ok() && tab == BranchTab::Branches {
+            result = self.svn.switch(&to);
+        }
+        self.after_change(result);
     }
 
     /// Shows the other tab of the Branches panel.
@@ -1346,6 +1399,55 @@ impl App {
                 }
                 self.popup = Some(Popup::Reword { revision, message });
             }
+            Popup::NewCopy {
+                tab,
+                mut name,
+                mut message,
+                mut field,
+                selected,
+                mut from_selected,
+            } => {
+                match (key.code, field) {
+                    (KeyCode::Esc, _) => return,
+                    (KeyCode::Tab, CopyField::Name) => field = CopyField::Message,
+                    (KeyCode::Tab, CopyField::Message) if selected.is_some() => {
+                        field = CopyField::Source
+                    }
+                    (KeyCode::Tab, _) => field = CopyField::Name,
+                    (KeyCode::Enter, _) if name.trim().is_empty() => {
+                        self.message = Some("Type a name first.".to_string());
+                    }
+                    (KeyCode::Enter, _) if message.trim().is_empty() => {
+                        self.message = Some("Type a log message first.".to_string());
+                    }
+                    (KeyCode::Enter, _) => {
+                        let revision = selected.filter(|_| from_selected);
+                        return self.create_copy(tab, name.trim(), &message, revision);
+                    }
+                    (_, CopyField::Source) => {
+                        if matches!(
+                            key.code,
+                            KeyCode::Char(' ' | 'h' | 'l') | KeyCode::Left | KeyCode::Right
+                        ) {
+                            from_selected = !from_selected;
+                        }
+                    }
+                    (_, CopyField::Name) => {
+                        type_into(&mut name, key);
+                    }
+                    (_, CopyField::Message) => {
+                        type_into(&mut message, key);
+                    }
+                }
+                self.popup = Some(Popup::NewCopy {
+                    tab,
+                    name,
+                    message,
+                    field,
+                    selected,
+                    from_selected,
+                });
+            }
             Popup::Confirm { action, .. } => {
                 if key.code == KeyCode::Char('y') {
                     self.run_pending(action);
@@ -1709,6 +1811,7 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') if self.focus == Panel::Branches => self.ask_switch_branch(),
+            KeyCode::Char('n') => self.ask_new_copy(),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
             KeyCode::Char('A') => self.toggle_all_files(),
@@ -1945,6 +2048,9 @@ impl App {
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
             Some(Popup::Confirm { .. }) => return "y: yes  any other key: cancel",
+            Some(Popup::NewCopy { .. }) => {
+                return "Tab: next line  Space: HEAD or the Log's revision  Enter: create  Esc: cancel";
+            }
             Some(Popup::Reword { .. }) => {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
@@ -1980,9 +2086,7 @@ impl App {
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  Tab/1-5: panel  r: reload  @: command log"
             }
-            Panel::Branches => {
-                "[/]: branches/tags  j/k: select  Enter: log  Space: switch  q: quit"
-            }
+            Panel::Branches => "[/]: branches/tags  j/k: select  Enter: log  Space: switch  n: new",
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
@@ -3376,6 +3480,40 @@ pub(crate) mod tests {
             })
         );
         assert!(app.marks.is_empty());
+    }
+
+    #[test]
+    fn n_opens_a_new_branch_popup_that_needs_a_name_and_a_message() {
+        let mut app = with_branches();
+        app.add_log_page(Ok(vec![entry(7)]));
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a name first."));
+        for c in "new".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a log message first."));
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::NewCopy {
+                tab: BranchTab::Branches,
+                name: "new".into(),
+                message: "m".into(),
+                field: CopyField::Source,
+                selected: Some(7),
+                from_selected: true
+            })
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.popup, None);
+        assert!(app.command_lines().iter().any(|l| l.ends_with(
+            "copy -m m -- file:///nonexistent/trunk@7 file:///nonexistent/branches/new"
+        )));
     }
 
     #[test]

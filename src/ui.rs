@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Panel, Popup, RevisionPaths, inner_rows, list_offset};
+use crate::app::{App, CopyField, Panel, Popup, RevisionPaths, inner_rows, list_offset};
 use crate::branches::BranchTab;
 use crate::svn::Item;
 
@@ -170,6 +170,42 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
                 area,
             );
+        }
+        Popup::NewCopy {
+            tab,
+            name,
+            message,
+            field,
+            selected,
+            from_selected,
+        } => {
+            let cursor = |on: CopyField| if *field == on { "▏" } else { "" };
+            let source = match (selected, from_selected) {
+                (Some(revision), false) => format!("[HEAD]  r{revision}"),
+                (Some(revision), true) => format!("HEAD  [r{revision}]"),
+                (None, _) => "HEAD".to_string(),
+            };
+            let from = app
+                .info
+                .as_ref()
+                .map(|i| i.relative_url.as_str())
+                .unwrap_or_default();
+            let lines = vec![
+                Line::from(format!("Name:     {name}{}", cursor(CopyField::Name))),
+                Line::from(format!("Message:  {message}{}", cursor(CopyField::Message))),
+                Line::from(format!(
+                    "From:     {from} at {source}{}",
+                    cursor(CopyField::Source)
+                )),
+            ];
+            let title = match tab {
+                BranchTab::Branches => " New branch: the working copy switches to it ",
+                BranchTab::Tags => " New tag ",
+            };
+            let block = Block::bordered()
+                .title(title)
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Confirm { question, .. } => {
             let lines = vec![

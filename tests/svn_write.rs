@@ -397,3 +397,44 @@ fn space_switches_to_a_branch_and_takes_the_local_changes_along() {
         "local\n"
     );
 }
+
+#[test]
+fn n_creates_a_branch_and_switches_but_a_tag_stays_put() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let root = with_branch(&f);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    read_branches(&mut app);
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('n'));
+    type_text(&mut app, "next");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "Branch next");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(
+        app.info.as_ref().unwrap().url,
+        format!("{root}/branches/next")
+    );
+    read_branches(&mut app);
+    assert_eq!(app.branch_names(), ["fix", "next"]);
+
+    press(&mut app, KeyCode::Char(']'));
+    press(&mut app, KeyCode::Char('n'));
+    type_text(&mut app, "2.0");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "Tag 2.0");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(
+        app.info.as_ref().unwrap().url,
+        format!("{root}/branches/next")
+    );
+    read_branches(&mut app);
+    app.branch_tab = lazy_svn::branches::BranchTab::Tags;
+    assert_eq!(app.branch_names(), ["2.0"]);
+}

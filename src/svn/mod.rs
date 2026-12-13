@@ -209,6 +209,12 @@ impl Svn {
         self.run(&["switch", "--", url, "."])
     }
 
+    /// Copies `from` to `to` in the repository, as one commit with `message`: a new
+    /// branch or tag.
+    pub fn copy_url(&self, from: &str, to: &str, message: &str) -> Result<String> {
+        self.run(&["copy", "-m", message, "--", from, to])
+    }
+
     /// The folders directly under `url`, such as the branches of a project.
     pub fn list_folders(&self, url: &str) -> Result<Vec<String>> {
         Ok(crate::branches::folders(&self.run(&["list", "--", url])?))
