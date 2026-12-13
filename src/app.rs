@@ -55,6 +55,9 @@ pub struct LogTarget {
     pub wc_path: Option<String>,
     /// The name in the panel title.
     pub label: String,
+    /// The branch or tag to merge from, matched to the working copy's folder; `None`
+    /// for a file's history.
+    pub merge_source: Option<String>,
 }
 
 /// The panels of the left column, top to bottom.
@@ -105,6 +108,8 @@ impl Panel {
 pub enum Pending {
     /// `svn update -r revision path`.
     UpdateTo { revision: u64, path: String },
+    /// `svn update`, offered before a merge into a mixed-revision working copy.
+    Update,
     /// `svn switch url`: the working copy moves to another branch or tag.
     Switch { url: String },
     /// `svn merge -c -revision source target`: takes a revision's changes back.
@@ -309,6 +314,10 @@ pub struct App {
     pub branch_tab: BranchTab,
     pub branch_lists: BranchLists,
     pub branch_selected: usize,
+    /// The revisions of the open branch's log not merged into the working copy yet.
+    pub eligible: BTreeSet<u64>,
+    /// Revisions of the open branch's log marked with Space, to merge together.
+    pub log_marks: BTreeSet<u64>,
     /// The branches and tags being read in the background.
     branches_loading: Option<Receiver<BranchLists>>,
     /// The working copy's log while a file's history stands in for it.
@@ -369,6 +378,8 @@ impl App {
             branch_lists: BranchLists::default(),
             branch_selected: 0,
             branches_loading: None,
+            eligible: BTreeSet::new(),
+            log_marks: BTreeSet::new(),
             saved_history: None,
             cache_dir: None,
             state_dir: None,
@@ -561,6 +572,8 @@ impl App {
         self.log_paths = None;
         self.diff_base = None;
         self.log_target = None;
+        self.eligible.clear();
+        self.log_marks.clear();
         self.saved_history = None;
         self.log_store = self.open_log_store();
         self.load_stored_log();
@@ -792,11 +805,79 @@ impl App {
             .get(self.branch_selected)
             .cloned()
             .unwrap_or_default();
+        let source = self.selected_branch_target();
         self.open_log(LogTarget {
+            merge_source: source.clone(),
             arg: url,
             wc_path: None,
             label: format!("{}/{name}", self.branch_tab.folder()),
         });
+        if let Some(source) = source {
+            match self.svn.eligible(&source) {
+                Ok(revisions) => self.eligible = revisions.into_iter().collect(),
+                Err(e) => self.message = Some(e.to_string()),
+            }
+        }
+    }
+
+    /// The branch or tag whose log is open, to merge from.
+    fn merge_source(&self) -> Option<String> {
+        self.log_target.as_ref()?.merge_source.clone()
+    }
+
+    /// Whether a merge has to wait: svn refuses to merge into a working copy with
+    /// local changes or mixed revisions. Mixed revisions get an update offered.
+    fn merge_blocked(&mut self) -> bool {
+        if self.local_changes() > 0 {
+            self.message = Some("Commit or revert the local changes before merging.".to_string());
+            return true;
+        }
+        let revisions = match self.svn.revisions() {
+            Ok(revisions) => revisions.into_iter().collect::<BTreeSet<u64>>(),
+            Err(e) => {
+                self.message = Some(e.to_string());
+                return true;
+            }
+        };
+        if revisions.len() > 1 {
+            self.popup = Some(Popup::Confirm {
+                question: "The working copy has mixed revisions, which svn does not merge into. \
+                           Update it first?"
+                    .to_string(),
+                action: Pending::Update,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Marks or unmarks the selected revision of an open branch's log for a merge.
+    fn toggle_log_mark(&mut self) {
+        if let Some(revision) = self.selected_log_entry().map(|e| e.revision)
+            && !self.log_marks.remove(&revision)
+        {
+            self.log_marks.insert(revision);
+        }
+    }
+
+    /// Merges the marked revisions of the open branch's log, or the selected one.
+    fn merge_selected_revisions(&mut self) {
+        let Some(source) = self.merge_source() else {
+            return;
+        };
+        let revisions: Vec<u64> = if self.log_marks.is_empty() {
+            self.selected_log_entry()
+                .map(|e| e.revision)
+                .into_iter()
+                .collect()
+        } else {
+            self.log_marks.iter().copied().collect()
+        };
+        if revisions.is_empty() || self.merge_blocked() {
+            return;
+        }
+        let result = self.svn.merge_revisions(&source, &revisions);
+        self.after_change(result);
     }
 
     /// Reads the Files list: the changes, or every file when `all_files` is on.
@@ -1111,11 +1192,13 @@ impl App {
     fn history_target(&self) -> Option<LogTarget> {
         match self.focus {
             Panel::Files => self.selected_file().map(|f| LogTarget {
+                merge_source: None,
                 arg: f.path.clone(),
                 wc_path: Some(f.path.clone()),
                 label: f.path.clone(),
             }),
             Panel::Log => self.selected_change().map(|(_, path, url)| LogTarget {
+                merge_source: None,
                 arg: url,
                 wc_path: self.wc_path_of(&path.path),
                 label: path.path,
@@ -1149,6 +1232,8 @@ impl App {
 
     /// Shows the log of `target` in the Log, in place of the working copy's.
     fn open_log(&mut self, target: LogTarget) {
+        self.eligible.clear();
+        self.log_marks.clear();
         self.end_search();
         self.log_filter.clear();
         self.log_paths = None;
@@ -1175,6 +1260,8 @@ impl App {
         if self.log_target.take().is_none() {
             return false;
         }
+        self.eligible.clear();
+        self.log_marks.clear();
         self.end_search();
         self.log_filter.clear();
         self.log_paths = None;
@@ -1725,6 +1812,7 @@ impl App {
         let result = match &action {
             Pending::UpdateTo { revision, path } => self.svn.update_to(*revision, path),
             Pending::Switch { url } => self.svn.switch(url),
+            Pending::Update => self.svn.update(),
             Pending::Undo {
                 revision,
                 source,
@@ -1914,6 +2002,12 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') if self.focus == Panel::Branches => self.ask_switch_branch(),
+            KeyCode::Char(' ') if self.focus == Panel::Log && self.merge_source().is_some() => {
+                self.toggle_log_mark()
+            }
+            KeyCode::Char('M') if self.focus == Panel::Log && self.log_paths.is_none() => {
+                self.merge_selected_revisions()
+            }
             KeyCode::Char('n') => self.ask_new_copy(),
             KeyCode::Char('d') if self.focus == Panel::Branches => self.ask_delete_branch(),
             KeyCode::Char(' ') => self.toggle_mark(),
@@ -2186,6 +2280,9 @@ impl App {
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
+            }
+            Panel::Log if self.merge_source().is_some() => {
+                "j/k: select  Space: mark  M: merge  Enter: changed files  l: details  W: compare  Esc: back"
             }
             Panel::Log => {
                 "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
@@ -3331,6 +3428,7 @@ pub(crate) mod tests {
         assert_eq!(
             app.log_target,
             Some(LogTarget {
+                merge_source: None,
                 arg: "b".into(),
                 wc_path: Some("b".into()),
                 label: "b".into()
@@ -3356,6 +3454,7 @@ pub(crate) mod tests {
         assert_eq!(
             app.log_target,
             Some(LogTarget {
+                merge_source: None,
                 arg: "file:///nonexistent/trunk/a.txt@5".into(),
                 wc_path: Some("a.txt".into()),
                 label: "/trunk/a.txt".into()
@@ -3375,6 +3474,7 @@ pub(crate) mod tests {
         app.cache_dir = Some(dir.path().to_path_buf());
         app.log_store = app.open_log_store();
         app.log_target = Some(LogTarget {
+            merge_source: None,
             arg: "a.txt".into(),
             wc_path: Some("a.txt".into()),
             label: "a.txt".into(),
@@ -3445,6 +3545,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('n')));
         assert_eq!(app.popup, None);
         app.log_target = Some(LogTarget {
+            merge_source: None,
             arg: "file:///nonexistent/branches/b/x.txt@4".into(),
             wc_path: None,
             label: "/branches/b/x.txt".into(),
@@ -3555,6 +3656,7 @@ pub(crate) mod tests {
         assert_eq!(
             app.log_target,
             Some(LogTarget {
+                merge_source: None,
                 arg: "file:///nonexistent/tags/1.0".into(),
                 wc_path: None,
                 label: "tags/1.0".into()
@@ -3681,6 +3783,45 @@ pub(crate) mod tests {
                 .iter()
                 .any(|l| l.ends_with("relocate -- file:///nonexistent file:///nonexistent2"))
         );
+    }
+
+    #[test]
+    fn a_branch_log_marks_revisions_to_merge_and_m_checks_the_working_copy_first() {
+        let mut app = with_branches();
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.log_target.as_ref().and_then(|t| t.merge_source.clone()),
+            Some("file:///nonexistent/branches/fix".into())
+        );
+        assert!(app.command_lines().iter().any(|l| {
+            l.ends_with("mergeinfo --show-revs eligible -- file:///nonexistent/branches/fix .")
+        }));
+        app.add_log_page(Ok(vec![entry(5), entry(4)]));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Char('k')));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.log_marks, BTreeSet::from([4]));
+        app.files = vec![FileStatus {
+            path: "a".into(),
+            item: Item::Modified,
+        }];
+        app.handle_key(key(KeyCode::Char('M')));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Commit or revert the local changes before merging.")
+        );
+        app.files.clear();
+        app.handle_key(key(KeyCode::Char('M')));
+        assert!(app.message.is_some());
+        assert!(
+            app.command_lines()
+                .iter()
+                .any(|l| l.ends_with("info -R --show-item revision"))
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.log_marks.is_empty());
     }
 
     #[test]
