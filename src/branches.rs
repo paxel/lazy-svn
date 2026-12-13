@@ -30,20 +30,41 @@ impl BranchTab {
 /// The project root of `url`: the part before `/trunk`, `/branches/<name>` or
 /// `/tags/<name>`. `None` when the URL has none of them.
 pub fn project_root(url: &str) -> Option<String> {
+    split(url).map(|parts| parts.root)
+}
+
+/// The URL of the line `url` is in, `<root>/trunk` or `<root>/branches/<name>`, and the
+/// path of `url` inside it, empty at the top: `src/ui` for `<root>/trunk/src/ui`.
+pub fn line_and_inner(url: &str) -> Option<(String, String)> {
+    split(url).map(|parts| (parts.line, parts.inner))
+}
+
+struct Parts {
+    root: String,
+    line: String,
+    inner: String,
+}
+
+fn split(url: &str) -> Option<Parts> {
     let url = url.trim_end_matches('/');
     let (scheme, rest) = url.split_once("://")?;
     let segments: Vec<&str> = rest.split('/').collect();
     // The first segment is the host, which is never a layout folder.
-    let at = segments.iter().enumerate().skip(1).find_map(|(i, s)| {
+    let (at, length) = segments.iter().enumerate().skip(1).find_map(|(i, s)| {
         let named = segments.get(i.saturating_add(1)).is_some();
         match *s {
-            "trunk" => Some(i),
-            "branches" | "tags" if named => Some(i),
+            "trunk" => Some((i, 1)),
+            "branches" | "tags" if named => Some((i, 2)),
             _ => None,
         }
     })?;
-    let root = segments.get(..at)?.join("/");
-    Some(format!("{scheme}://{root}"))
+    let end = at.saturating_add(length);
+    let join = |part: Option<&[&str]>| part.map(|p| p.join("/")).unwrap_or_default();
+    Some(Parts {
+        root: format!("{scheme}://{}", join(segments.get(..at))),
+        line: format!("{scheme}://{}", join(segments.get(..end))),
+        inner: join(segments.get(end..)),
+    })
 }
 
 /// The URL of branch or tag `name` under the project `root`.
@@ -84,6 +105,18 @@ mod tests {
         assert_eq!(project_root("https://trunk/svn"), None);
         assert_eq!(project_root("https://host/svn/trunk-tools/x"), None);
         assert_eq!(project_root("not a url"), None);
+    }
+
+    #[test]
+    fn a_url_splits_into_its_line_and_the_path_inside() {
+        assert_eq!(
+            line_and_inner("https://h/p/trunk/src/ui"),
+            Some(("https://h/p/trunk".to_string(), "src/ui".to_string()))
+        );
+        assert_eq!(
+            line_and_inner("https://h/p/branches/fix/"),
+            Some(("https://h/p/branches/fix".to_string(), String::new()))
+        );
     }
 
     #[test]

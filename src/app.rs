@@ -632,6 +632,23 @@ impl App {
         }
     }
 
+    /// The selected branch's or tag's counterpart of the working copy's folder: the
+    /// branch itself, or the same folder inside it for a checkout below the top.
+    fn selected_branch_target(&self) -> Option<String> {
+        let url = self.selected_branch_url()?;
+        let inner = self
+            .info
+            .as_ref()
+            .and_then(|i| crate::branches::line_and_inner(&i.url))
+            .map(|(_, inner)| inner)
+            .unwrap_or_default();
+        Some(if inner.is_empty() {
+            url
+        } else {
+            format!("{url}/{inner}")
+        })
+    }
+
     /// The URL of the selected branch or tag.
     fn selected_branch_url(&self) -> Option<String> {
         let root = self.branch_root.as_ref()?;
@@ -649,7 +666,7 @@ impl App {
 
     /// Asks before switching the working copy to the selected branch or tag.
     fn ask_switch_branch(&mut self) {
-        let Some(url) = self.selected_branch_url() else {
+        let Some(url) = self.selected_branch_target() else {
             return;
         };
         let name = self
