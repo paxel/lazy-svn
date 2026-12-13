@@ -122,7 +122,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             let mut lines = vec![
                 Line::from(format!("Path: {path}▏")),
                 Line::styled(
-                    "Tab: check out a URL into a new working copy",
+                    "Tab: check out a URL into a new working copy (folder, depth)",
                     Style::new().fg(app.theme.dim),
                 ),
                 Line::raw(""),

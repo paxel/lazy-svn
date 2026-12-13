@@ -658,6 +658,20 @@ impl App {
         });
     }
 
+    /// Starts outside a working copy, which `svn info` refused with `error`: the switch
+    /// popup offers the recent working copies, a path and a checkout.
+    pub fn start_outside(&mut self, error: &str) {
+        self.svn
+            .journal()
+            .push(format!("  ! {}", error.lines().next().unwrap_or_default()));
+        self.follow_journal();
+        self.open_switch();
+        self.message = Some(format!(
+            "{} is no working copy: pick one, type a path, or Tab to check one out.",
+            self.svn.dir().display()
+        ));
+    }
+
     /// Switches lazysvn to the working copy at `path`, which stays as it is when `path`
     /// is not one.
     pub fn switch_to(&mut self, path: std::path::PathBuf) {
@@ -730,6 +744,10 @@ impl App {
     fn checkout_base(&self) -> std::path::PathBuf {
         let dir = self.svn.dir();
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        // Started outside a working copy: the folder lazysvn was started in.
+        if self.info.is_none() {
+            return dir;
+        }
         dir.parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or(dir)

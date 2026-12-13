@@ -64,15 +64,19 @@ fn main() -> ExitCode {
     app.state_dir = state_dir(std::env::consts::OS, |name| std::env::var(name).ok());
     app.config_dir = config_dir(std::env::consts::OS, |name| std::env::var(name).ok());
     app.load_config();
-    // Refuse to start outside a working copy, before the screen is taken over.
-    if let Err(e) = app.svn.info() {
-        eprintln!("lazysvn: {e}");
-        return ExitCode::FAILURE;
+    match app.svn.info() {
+        Ok(_) => {
+            app.remember_working_copy();
+            app.reload();
+            // After the first reload, so the startup lines are the newest in the command log.
+            app.welcome();
+        }
+        // Outside a working copy: start with the switch popup to pick or check one out.
+        Err(e) => {
+            app.welcome();
+            app.start_outside(&e.to_string());
+        }
     }
-    app.remember_working_copy();
-    app.reload();
-    // After the first reload, so the startup lines are the newest in the command log.
-    app.welcome();
 
     // ratatui::init installs a panic hook that restores the terminal first.
     let mut terminal = ratatui::init();

@@ -1324,3 +1324,47 @@ fn the_checkout_popup_checks_out_at_the_chosen_depth() {
     assert!(base.join("shallow/a.txt").exists());
     assert!(!base.join("shallow/sub").exists());
 }
+
+#[test]
+fn started_outside_a_working_copy_the_switch_popup_checks_one_out_there() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let outside = tempfile::tempdir().unwrap();
+    let outside_path = outside.path().canonicalize().unwrap();
+
+    let mut app = App::new(Svn::new(&outside_path));
+    let Err(error) = app.svn.info() else {
+        panic!("a working copy");
+    };
+    app.start_outside(&error.to_string());
+    assert!(matches!(
+        app.popup,
+        Some(lazy_svn::app::Popup::Switch { .. })
+    ));
+    assert!(
+        app.message
+            .as_deref()
+            .unwrap()
+            .contains("is no working copy")
+    );
+    press(&mut app, KeyCode::Tab);
+    match &app.popup {
+        Some(lazy_svn::app::Popup::Checkout { target, .. }) => {
+            assert_eq!(std::path::Path::new(target), outside_path.as_path())
+        }
+        other => panic!("no checkout popup: {other:?}"),
+    }
+    type_text(&mut app, &f.url);
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "wc2");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(app.svn.dir(), outside_path.join("wc2").as_path());
+    assert!(app.info.is_some());
+}
