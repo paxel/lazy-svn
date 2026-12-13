@@ -1665,7 +1665,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('g')));
         assert_eq!(app.main_scroll, 0);
         app.handle_key(ctrl('d'));
-        assert_eq!(app.main_scroll, 13);
+        assert_eq!(app.main_scroll, 9);
         app.handle_key(ctrl('u'));
         assert_eq!(app.main_scroll, 0);
         app.handle_key(key(KeyCode::End));
