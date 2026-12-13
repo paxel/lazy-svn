@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.7.0]
 
+### Added
+- A third tab, Browse, in the Branches panel [3] lists the repository folder by folder: Enter goes into a folder, Backspace or `h` goes up, and the main pane shows the selected file; `v` shows the tree at the revision selected in the Log (`@N` in the tab title), or at HEAD again ([lsvn-1045](https://github.com/paxel/lazy-svn/issues/48)).
+
 ---
 
 Historical changes have been moved to [OLDER_CHANGES.md](OLDER_CHANGES.md).

@@ -309,8 +309,13 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         (false, false) => format!(" [{number}] {name} /{filter} "),
         (true, false) => format!(" [{number}] {name} "),
     };
-    let block = if panel == Panel::Branches {
-        Block::bordered().title(branch_tabs(number, app.branch_tab))
+    let block = if panel == Panel::Branches && app.browsing {
+        let path = format!(" /{} ", app.browse.path);
+        Block::bordered()
+            .title(branch_tabs(number, app))
+            .title_bottom(path)
+    } else if panel == Panel::Branches {
+        Block::bordered().title(branch_tabs(number, app))
     } else {
         Block::bordered().title(title)
     };
@@ -321,10 +326,11 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
     }
 }
 
-/// The title of the Branches panel: both tabs, the shown one highlighted.
-fn branch_tabs(number: u8, shown: BranchTab) -> Line<'static> {
-    let tab = |tab: BranchTab, name: &'static str| {
-        if tab == shown {
+/// The title of the Branches panel: its three tabs, the shown one highlighted, and the
+/// browser's revision when it is not HEAD.
+fn branch_tabs(number: u8, app: &App) -> Line<'static> {
+    let tab = |shown: bool, name: String| {
+        if shown {
             Span::styled(
                 name,
                 Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
@@ -333,11 +339,18 @@ fn branch_tabs(number: u8, shown: BranchTab) -> Line<'static> {
             Span::raw(name)
         }
     };
+    let browse = match app.browse.revision {
+        Some(revision) => format!("Browse @{revision}"),
+        None => "Browse".to_string(),
+    };
+    let on = |t: BranchTab| !app.browsing && app.branch_tab == t;
     Line::from(vec![
         Span::raw(format!(" [{number}] ")),
-        tab(BranchTab::Branches, "Branches"),
+        tab(on(BranchTab::Branches), "Branches".into()),
         Span::raw(" - "),
-        tab(BranchTab::Tags, "Tags"),
+        tab(on(BranchTab::Tags), "Tags".into()),
+        Span::raw(" - "),
+        tab(app.browsing, browse),
         Span::raw(" "),
     ])
 }
@@ -414,8 +427,43 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// The browser's folder: folders in blue with a trailing `/`, then why it is empty.
+fn draw_browse(frame: &mut Frame, app: &App, area: Rect) {
+    let items: Vec<ListItem> = match &app.browse.entries {
+        Err(e) => vec![ListItem::new(Line::styled(
+            e.lines().next().unwrap_or_default().to_string(),
+            Style::new().fg(Color::Gray),
+        ))],
+        Ok(entries) => entries
+            .iter()
+            .map(|e| {
+                if e.folder {
+                    ListItem::new(Line::styled(
+                        format!("{}/", e.name),
+                        Style::new().fg(Color::Blue),
+                    ))
+                } else {
+                    ListItem::new(e.name.clone())
+                }
+            })
+            .collect(),
+    };
+    let shown = app.browse.shown();
+    let selected = (!shown.is_empty()).then_some(app.browse.selected);
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.browse.selected, inner_rows(area)))
+        .with_selected(selected);
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Branches))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 /// The branches or tags of the project, or why there are none.
 fn draw_branches(frame: &mut Frame, app: &App, area: Rect) {
+    if app.browsing {
+        return draw_browse(frame, app, area);
+    }
     let note = |text: String| {
         vec![ListItem::new(Line::styled(
             text,
@@ -894,10 +942,24 @@ pub(crate) mod tests {
             tags: Err("svn: E170000: URL 'file:///r/tags' doesn't exist".into()),
         };
         let screen = render(&app);
-        assert!(screen.contains("[3] Branches - Tags"));
+        assert!(screen.contains("[3] Branches - Tags - Browse"));
         assert!(screen.contains("fix-login"));
         app.branch_tab = BranchTab::Tags;
         assert!(render(&app).contains("E170000"));
+    }
+
+    #[test]
+    fn the_browser_shows_its_folder_revision_and_path() {
+        let mut app = app();
+        app.browsing = true;
+        app.browse.path = "trunk".into();
+        app.browse.revision = Some(12);
+        app.browse.entries = Ok(crate::browse::entries("src/\nREADME\n"));
+        let screen = render(&app);
+        assert!(screen.contains("Browse @12"));
+        assert!(screen.contains("src/"));
+        assert!(screen.contains("README"));
+        assert!(screen.contains("/trunk"));
     }
 
     #[test]

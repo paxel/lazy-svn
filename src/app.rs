@@ -316,6 +316,9 @@ pub struct App {
     pub branch_tab: BranchTab,
     pub branch_lists: BranchLists,
     pub branch_selected: usize,
+    /// The Branches panel shows its third tab, the repository browser.
+    pub browsing: bool,
+    pub browse: crate::browse::Browse,
     /// The revisions of the open branch's log not merged into the working copy yet.
     pub eligible: BTreeSet<u64>,
     /// Revisions of the open branch's log marked with Space, to merge together.
@@ -380,6 +383,8 @@ impl App {
             branch_lists: BranchLists::default(),
             branch_selected: 0,
             branches_loading: None,
+            browsing: false,
+            browse: crate::browse::Browse::default(),
             eligible: BTreeSet::new(),
             log_marks: BTreeSet::new(),
             saved_history: None,
@@ -580,6 +585,10 @@ impl App {
         self.log_store = self.open_log_store();
         self.load_stored_log();
         self.read_branches();
+        self.browse.read = false;
+        if self.browsing {
+            self.read_browse();
+        }
         self.show_selected();
     }
 
@@ -787,14 +796,132 @@ impl App {
         }
     }
 
-    /// Shows the other tab of the Branches panel.
-    fn switch_branch_tab(&mut self) {
+    /// Shows the next tab of the Branches panel, or the one before: Branches, Tags and
+    /// Browse, round.
+    fn cycle_branch_tab(&mut self, forward: bool) {
         if self.focus != Panel::Branches {
             return;
         }
-        self.branch_tab = self.branch_tab.other();
+        match (self.browsing, self.branch_tab, forward) {
+            (true, _, true) => {
+                self.browsing = false;
+                self.branch_tab = BranchTab::Branches;
+            }
+            (true, _, false) => {
+                self.browsing = false;
+                self.branch_tab = BranchTab::Tags;
+            }
+            (false, BranchTab::Tags, true) | (false, BranchTab::Branches, false) => {
+                self.browsing = true;
+            }
+            (false, tab, _) => self.branch_tab = tab.other(),
+        }
         self.branch_selected = 0;
+        if self.browsing && !self.browse.read {
+            self.read_browse();
+        }
         self.show_selected();
+    }
+
+    /// Reads the folder the browser shows, at its revision.
+    fn read_browse(&mut self) {
+        let Some(root) = self.info.as_ref().map(|i| i.root.clone()) else {
+            return;
+        };
+        let url = crate::browse::url(&root, &self.browse.path);
+        let target = crate::browse::pinned(&url, self.browse.revision);
+        self.browse.entries = self
+            .svn
+            .list(&target)
+            .map(|text| crate::browse::entries(&text))
+            .map_err(|e| e.to_string());
+        self.browse.read = true;
+        self.browse.selected = self
+            .browse
+            .selected
+            .min(self.browse.shown().len().saturating_sub(1));
+    }
+
+    /// The URL of the selected entry of the browser, without a revision, and the entry.
+    pub fn selected_browse_entry(&self) -> Option<(String, crate::browse::Entry)> {
+        let root = &self.info.as_ref()?.root;
+        let entry = self.browse.selected_entry()?.clone();
+        Some((
+            crate::browse::url(root, &self.browse.child(&entry.name)),
+            entry,
+        ))
+    }
+
+    /// What the main pane shows for the browser's selection: a file's content, or a
+    /// folder's URL.
+    fn browse_view(&mut self) -> Vec<String> {
+        let Some((url, entry)) = self.selected_browse_entry() else {
+            return Vec::new();
+        };
+        if entry.folder {
+            return vec![url];
+        }
+        let target = crate::browse::pinned(&url, self.browse.revision);
+        let result = self.svn.cat(&target);
+        self.cached_view(format!("cat {target}"), result)
+    }
+
+    /// Enter in the browser: goes into the selected folder, or scrolls a file's content.
+    fn browse_enter(&mut self) {
+        let Some(entry) = self.browse.selected_entry().cloned() else {
+            return;
+        };
+        if !entry.folder {
+            self.main_focused = true;
+            return;
+        }
+        self.browse.path = self.browse.child(&entry.name);
+        self.browse.selected = 0;
+        self.read_browse();
+        self.show_selected();
+    }
+
+    /// Backspace or `h` in the browser: goes up one folder, selecting the one left.
+    fn browse_up(&mut self) {
+        if self.browse.path.is_empty() {
+            return;
+        }
+        let (parent, name) = crate::browse::parent(&self.browse.path);
+        self.browse.path = parent;
+        self.read_browse();
+        self.browse.selected = self
+            .browse
+            .shown()
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap_or_default();
+        self.show_selected();
+    }
+
+    /// `v` in the browser: shows the tree at the revision selected in the Log, or at
+    /// HEAD again when it shows that revision already.
+    fn browse_at_log_revision(&mut self) {
+        let selected = self.selected_log_entry().map(|e| e.revision);
+        self.browse.revision = if self.browse.revision == selected {
+            None
+        } else {
+            selected
+        };
+        self.read_browse();
+        self.show_selected();
+    }
+
+    /// The keys of the browser tab. Returns whether the key was one of them; the keys of
+    /// the branch tabs do nothing here.
+    fn handle_browse_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Enter => self.browse_enter(),
+            KeyCode::Backspace | KeyCode::Char('h') => self.browse_up(),
+            KeyCode::Char('v') => self.browse_at_log_revision(),
+            KeyCode::Char(' ' | 'M' | 'n' | 'd') => {}
+            _ => return false,
+        }
+        true
     }
 
     /// Shows the selected branch's or tag's log in the Log panel.
@@ -1162,6 +1289,7 @@ impl App {
                 .cloned()
                 .into_iter()
                 .collect(),
+            Panel::Branches if self.browsing => self.browse_view(),
             Panel::Branches => self.selected_branch_url().into_iter().collect(),
             Panel::Info => Vec::new(),
         };
@@ -1409,6 +1537,9 @@ impl App {
                 None => Some((self.log_selected, self.visible_log().len())),
             },
             Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
+            Panel::Branches if self.browsing => {
+                Some((self.browse.selected, self.browse.shown().len()))
+            }
             Panel::Branches => Some((self.branch_selected, self.branch_names().len())),
             Panel::Info => None,
         }
@@ -1439,6 +1570,7 @@ impl App {
                 }
             }
             Panel::Commands => self.command_selected = index,
+            Panel::Branches if self.browsing => self.browse.selected = index,
             Panel::Branches => self.branch_selected = index,
             Panel::Info => {}
         }
@@ -2046,6 +2178,9 @@ impl App {
         if self.main_focused && self.handle_main_key(key) {
             return;
         }
+        if self.focus == Panel::Branches && self.browsing && self.handle_browse_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if control(key) => self.quit = true,
@@ -2056,7 +2191,8 @@ impl App {
             KeyCode::Char('3') => self.focus(Panel::Branches),
             KeyCode::Char('4') => self.focus(Panel::Log),
             KeyCode::Char('5') if self.show_commands => self.focus(Panel::Commands),
-            KeyCode::Char('[') | KeyCode::Char(']') => self.switch_branch_tab(),
+            KeyCode::Char(']') => self.cycle_branch_tab(true),
+            KeyCode::Char('[') => self.cycle_branch_tab(false),
             KeyCode::Char('@') => self.toggle_commands(),
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('d') if control(key) => self.move_by(self.half_list(), true),
@@ -2353,8 +2489,11 @@ impl App {
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
             }
+            Panel::Branches if self.browsing => {
+                "[/]: tabs  j/k: select  Enter: open  Backspace/h: up  v: at the Log's revision"
+            }
             Panel::Branches => {
-                "[/]: branches/tags  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
+                "[/]: tabs  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
             }
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
@@ -2394,6 +2533,26 @@ pub(crate) mod tests {
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Panel::Branches);
+    }
+
+    #[test]
+    fn the_branches_panel_cycles_through_three_tabs() {
+        let mut app = app();
+        app.focus = Panel::Branches;
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!((app.browsing, app.branch_tab), (false, BranchTab::Tags));
+        app.handle_key(key(KeyCode::Char(']')));
+        assert!(app.browsing);
+        assert!(app.key_help().contains("Backspace/h: up"));
+        // The keys of the branch tabs do nothing in the browser.
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.popup, None);
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!((app.browsing, app.branch_tab), (false, BranchTab::Branches));
+        app.handle_key(key(KeyCode::Char('[')));
+        assert!(app.browsing);
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!((app.browsing, app.branch_tab), (false, BranchTab::Tags));
     }
 
     #[test]

@@ -385,7 +385,7 @@ fn the_branches_panel_lists_branches_and_tags_and_shows_their_logs() {
     }
     assert_eq!(app.branch_names(), ["fix"]);
     app.handle_key(KeyEvent::from(KeyCode::Char('3')));
-    app.handle_key(KeyEvent::from(KeyCode::Char('[')));
+    app.handle_key(KeyEvent::from(KeyCode::Char(']')));
     assert_eq!(app.branch_names(), ["1.0"]);
     app.handle_key(KeyEvent::from(KeyCode::Enter));
     while app.log_is_loading() {
@@ -393,4 +393,61 @@ fn the_branches_panel_lists_branches_and_tags_and_shows_their_logs() {
     }
     let messages: Vec<&str> = app.log.iter().map(|e| e.message.as_str()).collect();
     assert_eq!(messages.first(), Some(&"Tag 1.0"));
+}
+
+#[test]
+fn the_browser_walks_the_tree_and_shows_files_at_a_revision() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    std::fs::create_dir(f.wc.join("src")).unwrap();
+    f.write("src/main.c", "first\n");
+    f.svn(&["add", "-q", "src"]);
+    f.svn(&["commit", "-q", "-m", "Add main"]);
+    f.write("src/main.c", "second\n");
+    f.svn(&["commit", "-q", "-m", "Change main"]);
+    f.svn(&["update", "-q"]);
+
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    let press = |app: &mut lazy_svn::app::App, code| app.handle_key(KeyEvent::from(code));
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('['));
+    assert!(app.browsing);
+    let names = |app: &lazy_svn::app::App| -> Vec<String> {
+        app.browse.shown().iter().map(|e| e.name.clone()).collect()
+    };
+    assert_eq!(names(&app), ["trunk"]);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.browse.path, "trunk");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.browse.path, "trunk/src");
+    assert_eq!(names(&app), ["main.c"]);
+    assert_eq!(app.main, ["second"]);
+
+    // The Log's oldest revision with main.c in it: r2, "Add main".
+    while app.log_is_loading() {
+        app.tick();
+    }
+    app.log_selected = app
+        .log
+        .iter()
+        .position(|e| e.message == "Add main")
+        .unwrap();
+    press(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.browse.revision, Some(2));
+    assert_eq!(app.main, ["first"]);
+    press(&mut app, KeyCode::Char('v'));
+    assert_eq!(app.browse.revision, None);
+
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.browse.path, "trunk");
+    assert_eq!(app.selected_browse_entry().unwrap().1.name, "src");
+    assert_eq!(app.main, [format!("{}/src", f.url)]);
+    press(&mut app, KeyCode::Char('h'));
+    press(&mut app, KeyCode::Char('h'));
+    assert_eq!(app.browse.path, "");
 }

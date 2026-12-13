@@ -279,6 +279,16 @@ impl Svn {
         Ok(crate::branches::folders(&self.run(&["list", "--", url])?))
     }
 
+    /// The files and folders directly under `url`, folders ending with `/`.
+    pub fn list(&self, url: &str) -> Result<String> {
+        self.run(&["list", "--", url])
+    }
+
+    /// The content of the file `url`, a URL with or without a peg revision.
+    pub fn cat(&self, url: &str) -> Result<String> {
+        self.run(&["cat", "--", url])
+    }
+
     /// The svn client's version, such as `1.14.5`.
     pub fn version(&self) -> Result<String> {
         Ok(self.run(&["--version", "--quiet"])?.trim().to_string())
