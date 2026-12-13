@@ -219,6 +219,11 @@ impl Svn {
         })
     }
 
+    /// What `svn info` says about `path`, as text.
+    pub fn info_text(&self, path: &str) -> Result<String> {
+        self.run(&["info", "--", path])
+    }
+
     /// The revisions of the working copy's items; more than one is a mixed-revision
     /// working copy.
     pub fn revisions(&self) -> Result<Vec<u64>> {

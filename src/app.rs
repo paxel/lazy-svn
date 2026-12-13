@@ -1105,11 +1105,11 @@ impl App {
         Some(crate::branches::url_of(root, self.branch_tab, name))
     }
 
-    /// How many files have local changes; unversioned files do not count.
+    /// How many files have local changes; unversioned files and externals do not count.
     fn local_changes(&self) -> usize {
         self.files
             .iter()
-            .filter(|f| !matches!(f.item, Item::Normal | Item::Unversioned))
+            .filter(|f| !matches!(f.item, Item::Normal | Item::Unversioned | Item::External))
             .count()
     }
 
@@ -1941,6 +1941,8 @@ impl App {
                 .svn
                 .tree_conflict(&file.path)
                 .map_err(|e| e.to_string()),
+            // Where the external comes from, as svn info tells it.
+            Item::External => self.svn.info_text(&file.path).map_err(|e| e.to_string()),
             _ => self.svn.diff(&file.path).map_err(|e| e.to_string()),
         };
         match text {

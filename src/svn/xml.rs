@@ -18,6 +18,8 @@ pub enum Item {
     /// the other.
     TreeConflict,
     Obstructed,
+    /// A folder brought in from elsewhere by the `svn:externals` of its parent.
+    External,
     /// Unchanged; only listed when every file is asked for.
     Normal,
     Other(String),
@@ -35,6 +37,7 @@ impl Item {
             Item::Missing => '!',
             Item::Conflicted | Item::TreeConflict => 'C',
             Item::Obstructed => '~',
+            Item::External => 'X',
             Item::Normal | Item::Other(_) => ' ',
         }
     }
@@ -117,6 +120,8 @@ pub fn parse_status_all(text: &str) -> Result<Vec<FileStatus>> {
 fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
     let doc = document(text)?;
     let mut files = Vec::new();
+    // An external's folder is listed again as the top of its own target.
+    let mut externals = std::collections::HashSet::new();
     for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
         let Some(status) = child(entry, "wc-status") else {
             continue;
@@ -132,13 +137,19 @@ fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
             "missing" => Item::Missing,
             "conflicted" => Item::Conflicted,
             "obstructed" => Item::Obstructed,
+            "external" => Item::External,
             _ if status.attribute("props") == Some("conflicted") => Item::Conflicted,
             "normal" if props_modified => Item::Modified,
             "normal" if all => Item::Normal,
-            "normal" | "none" | "external" | "ignored" => continue,
+            "normal" | "none" | "ignored" => continue,
             other => Item::Other(other.to_string()),
         };
         let path = entry.attribute("path").unwrap_or_default().to_string();
+        if item == Item::External {
+            externals.insert(path.clone());
+        } else if externals.contains(&path) {
+            continue;
+        }
         files.push(FileStatus { path, item });
     }
     Ok(files)
@@ -212,6 +223,29 @@ pub fn parse_properties(text: &str) -> Result<Vec<Property>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_external_folder_is_listed_once_with_its_own_mark() {
+        let entry = |path: &str, item: &str| {
+            format!(r#"<entry path="{path}"><wc-status item="{item}" props="none"/></entry>"#)
+        };
+        let text = format!(
+            "<status><target path=\".\">{}{}{}</target><target path=\"ext\">{}</target></status>",
+            entry(".", "normal"),
+            entry("ext", "external"),
+            entry("ext/f", "unversioned"),
+            entry("ext", "normal"),
+        );
+        let all = parse_status_all(&text).unwrap();
+        let got: Vec<(&str, char)> = all
+            .iter()
+            .map(|f| (f.path.as_str(), f.item.letter()))
+            .collect();
+        assert_eq!(got, [(".", ' '), ("ext", 'X'), ("ext/f", '?')]);
+        let changes = parse_status(&text).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].item, Item::External);
+    }
 
     #[test]
     fn properties_keep_their_names_and_values() {

@@ -481,6 +481,7 @@ fn item_color(item: &Item) -> Color {
         | Item::Conflicted
         | Item::TreeConflict
         | Item::Obstructed => Color::Red,
+        Item::External => Color::Cyan,
         Item::Unversioned | Item::Other(_) => Color::Gray,
         Item::Normal => Color::Reset,
     }

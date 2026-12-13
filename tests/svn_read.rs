@@ -451,3 +451,29 @@ fn the_browser_walks_the_tree_and_shows_files_at_a_revision() {
     press(&mut app, KeyCode::Char('h'));
     assert_eq!(app.browse.path, "");
 }
+
+#[test]
+fn an_external_folder_is_marked_x_and_shows_where_it_comes_from() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let lib = f.url.replace("/trunk", "/lib");
+    f.svn(&["mkdir", "-q", "-m", "Add lib", &lib]);
+    f.svn(&["propset", "-q", "svn:externals", "^/lib ext", "."]);
+    f.svn(&["commit", "-q", "-m", "Bring in lib"]);
+    f.svn(&["update", "-q"]);
+
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    let got: Vec<(&str, char)> = app
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.item.letter()))
+        .collect();
+    assert_eq!(got, [("ext", 'X')]);
+    app.show_selected();
+    assert!(app.main.iter().any(|l| l == &format!("URL: {lib}")));
+    assert_eq!(app.message, None);
+}
