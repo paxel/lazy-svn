@@ -160,8 +160,19 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             target,
             field,
             export,
+            depth,
         } => {
             let cursor = |on: CheckoutField| if *field == on { "▏" } else { "" };
+            let depths: Vec<String> = crate::svn::Depth::ALL
+                .iter()
+                .map(|d| {
+                    if d == depth {
+                        format!("[{}]", d.name())
+                    } else {
+                        d.name().to_string()
+                    }
+                })
+                .collect();
             let kind = if *export {
                 "checkout  [export]: only the files"
             } else {
@@ -171,9 +182,36 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 Line::from(format!("URL:   {url}{}", cursor(CheckoutField::Url))),
                 Line::from(format!("Into:  {target}{}", cursor(CheckoutField::Target))),
                 Line::from(format!("As:    {kind}{}", cursor(CheckoutField::Kind))),
+                Line::from(format!(
+                    "Depth: {}{}",
+                    depths.join("  "),
+                    cursor(CheckoutField::Depth)
+                )),
             ];
             let block = Block::bordered()
                 .title(" Check out or export ")
+                .border_style(Style::new().fg(app.theme.popup_border));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Depth {
+            path,
+            current,
+            depth,
+        } => {
+            let mut lines = vec![
+                Line::from(format!("{path} is checked out at {}.", current.name())),
+                Line::raw(""),
+            ];
+            lines.extend(crate::svn::Depth::ALL.iter().map(|d| {
+                let text = format!("  {}", d.name());
+                if d == depth {
+                    Line::styled(text, selection_style(app))
+                } else {
+                    Line::raw(text)
+                }
+            }));
+            let block = Block::bordered()
+                .title(" Depth ")
                 .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
@@ -1239,6 +1277,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_depth_popup_names_the_current_depth_and_selects_the_new_one() {
+        let mut app = app();
+        app.popup = Some(Popup::Depth {
+            path: "docs".into(),
+            current: crate::svn::Depth::Infinity,
+            depth: crate::svn::Depth::Files,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("docs is checked out at infinity."));
+        assert!(screen.contains("  immediates"));
+    }
+
+    #[test]
     fn the_patch_popups_say_whether_they_write_or_apply() {
         let mut app = app();
         app.popup = Some(Popup::Patch {
@@ -1409,10 +1460,12 @@ pub(crate) mod tests {
             target: "/home/me/trunk".into(),
             field: CheckoutField::Kind,
             export: true,
+            depth: crate::svn::Depth::Files,
         });
         let screen = render(&app);
         assert!(screen.contains("Check out or export"));
         assert!(screen.contains("URL:   file:///r/trunk"));
+        assert!(screen.contains("Depth: empty  [files]  immediates  infinity"));
         assert!(screen.contains("Into:  /home/me/trunk"));
         assert!(screen.contains("checkout  [export]"));
     }

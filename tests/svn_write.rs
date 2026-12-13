@@ -792,6 +792,7 @@ fn o_in_the_browser_checks_out_a_folder_and_switches_to_it() {
         target: "second".into(),
         field: lazy_svn::app::CheckoutField::Target,
         export: false,
+        depth: lazy_svn::svn::Depth::Infinity,
     });
     press(&mut app, KeyCode::Enter);
 
@@ -1250,4 +1251,76 @@ fn a_lock_held_by_someone_else_shows_its_owner_and_cannot_be_taken() {
     assert!(app.message.is_some());
     select(&mut app, "a.txt");
     assert_eq!(app.selected_file().unwrap().lock, None);
+}
+
+#[test]
+fn shift_d_lowers_and_raises_the_depth_of_a_folder() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    std::fs::create_dir(f.wc.join("sub")).unwrap();
+    f.write("sub/x.txt", "x\n");
+    f.svn(&["add", "-q", "sub"]);
+    f.svn(&["commit", "-q", "-m", "Add sub"]);
+    f.svn(&["update", "-q"]);
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "sub");
+    press(&mut app, KeyCode::Char('D'));
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Char('k'));
+    }
+    press(&mut app, KeyCode::Enter);
+    let Some(lazy_svn::app::Popup::Confirm { question, .. }) = &app.popup else {
+        panic!("no confirmation: {:?}", app.message);
+    };
+    assert!(question.starts_with("Lower sub from infinity to empty?"));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert!(!f.wc.join("sub/x.txt").exists());
+
+    select(&mut app, "sub");
+    press(&mut app, KeyCode::Char('D'));
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(app.popup, None);
+    assert!(f.wc.join("sub/x.txt").exists());
+}
+
+#[test]
+fn the_checkout_popup_checks_out_at_the_chosen_depth() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    std::fs::create_dir(f.wc.join("sub")).unwrap();
+    f.write("sub/x.txt", "x\n");
+    f.svn(&["add", "-q", "a.txt", "sub"]);
+    f.svn(&["commit", "-q", "-m", "Add a and sub"]);
+    let base = f.wc.canonicalize().unwrap().parent().unwrap().to_path_buf();
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, &f.url);
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "shallow");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char('h'));
+    press(&mut app, KeyCode::Char('h'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(app.svn.dir(), base.join("shallow").as_path());
+    assert!(base.join("shallow/a.txt").exists());
+    assert!(!base.join("shallow/sub").exists());
 }

@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// does one action, which can mean different things in different panels: `delete`
 /// deletes a file, a branch or a stash, and `changelist` shows the browser at the Log's
 /// revision.
-pub const ACTIONS: [(&str, &str); 55] = [
+pub const ACTIONS: [(&str, &str); 56] = [
     ("quit", "q"),
     ("help", "?"),
     ("next_panel", "tab"),
@@ -51,6 +51,7 @@ pub const ACTIONS: [(&str, &str); 55] = [
     ("all_files", "A"),
     ("changelist", "v"),
     ("lock", "K"),
+    ("depth", "D"),
     ("stash", "s"),
     ("write_patch", "P"),
     ("apply_patch", "F"),

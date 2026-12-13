@@ -12,7 +12,7 @@ use ratatui::layout::{Position, Rect};
 use crate::branches::BranchTab;
 use crate::cache::LogStore;
 use crate::recent::{self, Recent};
-use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Property, Svn, SvnError};
+use crate::svn::{ChangedPath, Depth, FileStatus, Info, Item, LogEntry, Property, Svn, SvnError};
 use crate::ui::Areas;
 
 /// How many log entries one `svn log` call reads.
@@ -119,6 +119,8 @@ pub enum Pending {
     Update,
     /// `svn switch url`: the working copy moves to another branch or tag.
     Switch { url: String },
+    /// `svn update --set-depth`: a folder holds less than before.
+    SetDepth { path: String, depth: Depth },
     /// `svn patch file`: applies a patch file to the working copy.
     Patch { file: String },
     /// Deletes a stash's patch file.
@@ -155,6 +157,7 @@ pub enum CheckoutField {
     Target,
     /// Checkout or export.
     Kind,
+    Depth,
 }
 
 /// A window over the panels that takes the keys while it is open.
@@ -211,6 +214,14 @@ pub enum Popup {
         field: CheckoutField,
         /// Only write the files: `svn export`.
         export: bool,
+        depth: Depth,
+    },
+    /// The new depth of a folder of the working copy.
+    Depth {
+        path: String,
+        /// The depth it has now.
+        current: Depth,
+        depth: Depth,
     },
     /// A local folder to import into the server folder `into`, as a new folder named
     /// like the local one.
@@ -742,6 +753,7 @@ impl App {
             target,
             field,
             export: false,
+            depth: Depth::Infinity,
         });
     }
 
@@ -760,13 +772,13 @@ impl App {
 
     /// Checks `url` out into `target` and switches lazysvn to it, or only exports it.
     /// A relative `target` is taken from the folder the working copy is in.
-    fn checkout(&mut self, url: &str, target: &str, export: bool) {
+    fn checkout(&mut self, url: &str, target: &str, export: bool, depth: Depth) {
         let path = self.checkout_base().join(target);
         let target = path.display().to_string();
         let result = if export {
-            self.svn.export(url, &target)
+            self.svn.export(url, &target, depth)
         } else {
-            self.svn.checkout(url, &target)
+            self.svn.checkout(url, &target, depth)
         };
         match result {
             Ok(_) if export => self.message = Some(format!("Exported to {target}.")),
@@ -786,20 +798,29 @@ impl App {
         mut target: String,
         mut field: CheckoutField,
         mut export: bool,
+        mut depth: Depth,
         key: KeyEvent,
     ) {
         match (key.code, field) {
             (KeyCode::Esc, _) => return,
             (KeyCode::Tab, CheckoutField::Url) => field = CheckoutField::Target,
             (KeyCode::Tab, CheckoutField::Target) => field = CheckoutField::Kind,
-            (KeyCode::Tab, CheckoutField::Kind) => field = CheckoutField::Url,
+            (KeyCode::Tab, CheckoutField::Kind) => field = CheckoutField::Depth,
+            (KeyCode::Tab, CheckoutField::Depth) => field = CheckoutField::Url,
             (KeyCode::Enter, _) if url.trim().is_empty() => {
                 self.message = Some("Type the URL to check out first.".into());
             }
             (KeyCode::Enter, _) if target.trim().is_empty() => {
                 self.message = Some("Type the target folder first.".into());
             }
-            (KeyCode::Enter, _) => return self.checkout(url.trim(), target.trim(), export),
+            (KeyCode::Enter, _) => {
+                return self.checkout(url.trim(), target.trim(), export, depth);
+            }
+            (KeyCode::Char('h') | KeyCode::Left, CheckoutField::Depth) => depth = depth.previous(),
+            (KeyCode::Char(' ' | 'l') | KeyCode::Right, CheckoutField::Depth) => {
+                depth = depth.next()
+            }
+            (_, CheckoutField::Depth) => {}
             (_, CheckoutField::Kind) => {
                 if matches!(
                     key.code,
@@ -820,6 +841,7 @@ impl App {
             target,
             field,
             export,
+            depth,
         });
     }
 
@@ -1872,6 +1894,31 @@ impl App {
         }
     }
 
+    /// Opens the popup for the depth of the selected folder, in the all-files list.
+    fn ask_depth(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let Some(file) = self.selected_file() else {
+            return;
+        };
+        let path = file.path.clone();
+        if !self.all_files || !self.svn.dir().join(&path).is_dir() {
+            self.message = Some("Select a folder in the all-files list (A) first.".to_string());
+            return;
+        }
+        match self.svn.depth(&path) {
+            Ok(current) => {
+                self.popup = Some(Popup::Depth {
+                    path,
+                    current,
+                    depth: current,
+                })
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
     /// Opens the popup for the changelist of the marked files, or the selected one.
     fn ask_changelist(&mut self) {
         if self.focus != Panel::Files || self.targets().is_empty() {
@@ -2408,7 +2455,47 @@ impl App {
                 target,
                 field,
                 export,
-            } => self.handle_checkout_key(url, target, field, export, key),
+                depth,
+            } => self.handle_checkout_key(url, target, field, export, depth, key),
+            Popup::Depth {
+                path,
+                current,
+                mut depth,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter if depth == current => {}
+                KeyCode::Enter if depth < current => {
+                    self.popup = Some(Popup::Confirm {
+                        question: format!(
+                            "Lower {path} from {} to {}? What it no longer holds leaves the \
+                             working copy; changed files stay as unversioned.",
+                            current.name(),
+                            depth.name()
+                        ),
+                        action: Pending::SetDepth { path, depth },
+                    });
+                }
+                KeyCode::Enter => {
+                    let result = self.svn.set_depth(&path, depth);
+                    self.after_change(result);
+                }
+                code => {
+                    match code {
+                        KeyCode::Char('k' | 'h') | KeyCode::Up | KeyCode::Left => {
+                            depth = depth.previous()
+                        }
+                        KeyCode::Char('j' | 'l' | ' ') | KeyCode::Down | KeyCode::Right => {
+                            depth = depth.next()
+                        }
+                        _ => {}
+                    }
+                    self.popup = Some(Popup::Depth {
+                        path,
+                        current,
+                        depth,
+                    });
+                }
+            },
             Popup::Import {
                 into,
                 path,
@@ -2999,6 +3086,7 @@ impl App {
             Pending::Switch { url } => self.svn.switch(url),
             Pending::Update => self.svn.update(),
             Pending::MergeBranch { source } => self.svn.merge(source),
+            Pending::SetDepth { path, depth } => self.svn.set_depth(path, *depth),
             Pending::Patch { file } => self.svn.patch(file, self.patch_strip(), false),
             Pending::DropStash { file } => {
                 if let Err(e) = std::fs::remove_file(file) {
@@ -3256,6 +3344,7 @@ impl App {
             }
             KeyCode::Char('v') => self.ask_changelist(),
             KeyCode::Char('K') => self.toggle_lock(),
+            KeyCode::Char('D') => self.ask_depth(),
             KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
             KeyCode::Enter if self.focus == Panel::Branches => self.open_branch_log(),
             KeyCode::Enter if self.focus == Panel::Log && self.log_paths.is_none() => {
@@ -3508,8 +3597,11 @@ impl App {
             Some(Popup::Import { .. }) => {
                 return "Tab: folder or log message  Enter: import  Esc: cancel";
             }
+            Some(Popup::Depth { .. }) => {
+                return "j/k: choose the depth  Enter: set it  Esc: cancel";
+            }
             Some(Popup::Checkout { .. }) => {
-                return "Tab: next line  Space: checkout or export  Enter: run  Esc: cancel";
+                return "Tab: next line  Space: checkout or export, or the depth  Enter: run  Esc: cancel";
             }
             Some(Popup::Resolve { .. }) => {
                 return "m: mine  t: theirs  r: resolved  e: edit  l: merge tool  Esc: cancel";
@@ -3527,7 +3619,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  v: changelist  K: lock/unlock  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  v: changelist  K: lock/unlock  D: depth  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
