@@ -42,6 +42,8 @@ pub enum Panel {
     Info,
     Files,
     Log,
+    /// The command log under the main pane; Tab passes it by.
+    Commands,
 }
 
 impl Panel {
@@ -50,6 +52,7 @@ impl Panel {
             Panel::Info => "Working copy",
             Panel::Files => "Files",
             Panel::Log => "Log",
+            Panel::Commands => "Command log",
         }
     }
 
@@ -57,7 +60,7 @@ impl Panel {
         match self {
             Panel::Info => Panel::Files,
             Panel::Files => Panel::Log,
-            Panel::Log => Panel::Info,
+            Panel::Log | Panel::Commands => Panel::Info,
         }
     }
 
@@ -66,6 +69,7 @@ impl Panel {
             Panel::Info => Panel::Log,
             Panel::Files => Panel::Info,
             Panel::Log => Panel::Files,
+            Panel::Commands => Panel::Log,
         }
     }
 }
@@ -176,6 +180,12 @@ pub struct App {
     pub main_focused: bool,
     /// Where the panels were drawn last, for half pages and the mouse.
     pub areas: Areas,
+    /// The command log is shown under the main pane; `@` hides and shows it.
+    pub show_commands: bool,
+    /// The selected line of the command log.
+    pub command_selected: usize,
+    /// How many journal lines the command log has taken in, to follow new ones.
+    journal_seen: usize,
     /// The last error, shown in the status line until the next key.
     pub message: Option<String>,
     pub quit: bool,
@@ -208,8 +218,57 @@ impl App {
             main_scroll: 0,
             main_focused: false,
             areas: Areas::default(),
+            show_commands: true,
+            command_selected: 0,
+            journal_seen: 0,
             message: None,
             quit: false,
+        }
+    }
+
+    /// Writes the startup lines into the command log: versions, folders, where the keys are.
+    pub fn welcome(&mut self) {
+        let journal = self.svn.journal().clone();
+        let version = self.svn.version();
+        journal.push(format!("lazysvn {}", env!("CARGO_PKG_VERSION")));
+        journal.push("Inspired by Jesse Duffield's lazygit");
+        match version {
+            Ok(version) => journal.push(format!("svn client {version}")),
+            Err(_) => journal.push("svn client: version unknown"),
+        }
+        journal.push(match &self.cache_dir {
+            Some(dir) => format!("Cache folder: {}", dir.display()),
+            None => "Cache folder: none, the log is not stored".to_string(),
+        });
+        journal.push("The status line shows the keys of the focused panel; @ hides this log.");
+        self.follow_journal();
+    }
+
+    /// Takes in new journal lines: the selection follows them when it was on the last
+    /// line or the command log is not focused. Returns whether there were new lines.
+    pub fn follow_journal(&mut self) -> bool {
+        let len = self.svn.journal().len();
+        if len == self.journal_seen {
+            return false;
+        }
+        let at_end = self.command_selected.saturating_add(1) >= self.journal_seen;
+        if at_end || self.focus != Panel::Commands {
+            self.command_selected = len.saturating_sub(1);
+        }
+        self.journal_seen = len;
+        true
+    }
+
+    /// The lines of the command log.
+    pub fn command_lines(&self) -> Vec<String> {
+        self.svn.journal().lines()
+    }
+
+    /// Hides or shows the command log; a hidden log gives the focus back to the files.
+    fn toggle_commands(&mut self) {
+        self.show_commands = !self.show_commands;
+        if !self.show_commands && self.focus == Panel::Commands {
+            self.focus(Panel::Files);
         }
     }
 
@@ -311,13 +370,14 @@ impl App {
 
     /// Takes a finished log page, if any. Returns whether the screen changed.
     pub fn tick(&mut self) -> bool {
+        let journal = self.follow_journal();
         let Some((read, receiver)) = &self.log_loading else {
-            return false;
+            return journal;
         };
         let read = *read;
         let page = match receiver.try_recv() {
             Ok(page) => page,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return journal,
             Err(TryRecvError::Disconnected) => {
                 Err(SvnError::Parse("the log reader stopped".into()))
             }
@@ -434,6 +494,12 @@ impl App {
         self.main = match self.focus {
             Panel::Files => self.file_view(),
             Panel::Log => self.log_view(),
+            Panel::Commands => self
+                .command_lines()
+                .get(self.command_selected)
+                .cloned()
+                .into_iter()
+                .collect(),
             Panel::Info => Vec::new(),
         };
     }
@@ -476,6 +542,7 @@ impl App {
         match self.focus {
             Panel::Files => Some((self.file_selected, self.visible_files().len())),
             Panel::Log => Some((self.log_selected, self.visible_log().len())),
+            Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
             Panel::Info => None,
         }
     }
@@ -499,6 +566,7 @@ impl App {
                     self.load_log_page();
                 }
             }
+            Panel::Commands => self.command_selected = index,
             Panel::Info => {}
         }
         self.show_selected();
@@ -523,6 +591,7 @@ impl App {
         let area = match self.focus {
             Panel::Files => self.areas.files,
             Panel::Log => self.areas.log,
+            Panel::Commands => self.areas.commands,
             Panel::Info => self.areas.info,
         };
         half_page(area.height)
@@ -747,6 +816,8 @@ impl App {
             KeyCode::Char('1') => self.focus(Panel::Info),
             KeyCode::Char('2') => self.focus(Panel::Files),
             KeyCode::Char('3') => self.focus(Panel::Log),
+            KeyCode::Char('4') if self.show_commands => self.focus(Panel::Commands),
+            KeyCode::Char('@') => self.toggle_commands(),
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('d') if control(key) => self.move_by(self.half_list(), true),
             KeyCode::Char('u') if control(key) => self.move_by(self.half_list(), false),
@@ -780,7 +851,7 @@ impl App {
         match self.focus {
             Panel::Files => Some(&mut self.files_filter),
             Panel::Log => Some(&mut self.log_filter),
-            Panel::Info => None,
+            Panel::Info | Panel::Commands => None,
         }
     }
 
@@ -800,7 +871,7 @@ impl App {
             Panel::Files => self.file_selected = 0,
             Panel::Log if back => {}
             Panel::Log => self.log_selected = 0,
-            Panel::Info => {}
+            Panel::Info | Panel::Commands => {}
         }
         self.show_selected();
     }
@@ -899,6 +970,7 @@ impl App {
             (Panel::Info, areas.info),
             (Panel::Files, areas.files),
             (Panel::Log, areas.log),
+            (Panel::Commands, areas.commands),
         ]
         .into_iter()
         .find(|(_, area)| area.contains(at));
@@ -971,7 +1043,8 @@ impl App {
             Panel::Log => {
                 "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
             }
-            Panel::Info => "u: update  Tab/1-3: panel  r: reload  q: quit",
+            Panel::Info => "u: update  Tab/1-4: panel  r: reload  @: command log  q: quit",
+            Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
 }
@@ -1315,7 +1388,7 @@ pub(crate) mod tests {
     fn ctrl_d_and_ctrl_u_move_half_the_list() {
         let mut app = app();
         many_files(&mut app, 30);
-        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
+        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30), true);
         // The Files panel is 13 rows high: 11 inside the border, half of it 5.
         app.handle_key(ctrl('d'));
         assert_eq!(app.file_selected, 5);
@@ -1337,12 +1410,12 @@ pub(crate) mod tests {
     #[test]
     fn the_focused_main_pane_jumps_too() {
         let mut app = app();
-        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
+        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30), true);
         app.main = (0..100).map(|i| i.to_string()).collect();
         app.main_focused = true;
         app.handle_key(key(KeyCode::Char('G')));
-        // 29 rows high, 27 inside the border: the last line is at the bottom.
-        assert_eq!(app.main_scroll, 73);
+        // 20 rows high, 18 inside the border: the last line is at the bottom.
+        assert_eq!(app.main_scroll, 82);
         app.handle_key(key(KeyCode::Char('g')));
         assert_eq!(app.main_scroll, 0);
         app.handle_key(ctrl('d'));
@@ -1711,7 +1784,7 @@ pub(crate) mod tests {
     }
 
     fn screen(app: &mut App) {
-        app.areas = crate::ui::layout(Rect::new(0, 0, 100, 30));
+        app.areas = crate::ui::layout(Rect::new(0, 0, 100, 30), true);
     }
 
     #[test]
@@ -1787,6 +1860,80 @@ pub(crate) mod tests {
         app.filtering = true;
         app.handle_mouse(click(3, 1));
         assert_eq!(app.focus, Panel::Files);
+    }
+
+    #[test]
+    fn four_focuses_the_command_log_and_at_hides_it() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.focus, Panel::Commands);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Panel::Info);
+        app.focus = Panel::Commands;
+        app.handle_key(key(KeyCode::Char('@')));
+        assert!(!app.show_commands);
+        assert_eq!(app.focus, Panel::Files);
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.focus, Panel::Files);
+        app.handle_key(key(KeyCode::Char('@')));
+        assert!(app.show_commands);
+    }
+
+    #[test]
+    fn the_command_log_follows_new_lines_unless_scrolled_back() {
+        let mut app = app();
+        let journal = app.svn.journal().clone();
+        for i in 0..5 {
+            journal.push(format!("line {i}"));
+        }
+        assert!(app.follow_journal());
+        assert!(!app.follow_journal());
+        assert_eq!(app.command_selected, 4);
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.main, ["line 4"]);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.main, ["line 3"]);
+        journal.push("line 5");
+        assert!(app.tick());
+        assert_eq!(app.command_selected, 3);
+        app.handle_key(key(KeyCode::Char('G')));
+        journal.push("line 6");
+        app.follow_journal();
+        assert_eq!(app.command_selected, 6);
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(!app.filtering);
+    }
+
+    #[test]
+    fn a_click_or_the_wheel_on_the_command_log_focuses_it() {
+        let mut app = app();
+        screen(&mut app);
+        let journal = app.svn.journal().clone();
+        for i in 0..3 {
+            journal.push(format!("line {i}"));
+        }
+        app.follow_journal();
+        // The command log starts at row 20; its first line is drawn on row 21.
+        app.handle_mouse(click(50, 21));
+        assert_eq!(app.focus, Panel::Commands);
+        assert_eq!(app.command_selected, 0);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 22));
+        assert_eq!(app.command_selected, 1);
+        app.show_commands = false;
+        app.areas = crate::ui::layout(Rect::new(0, 0, 100, 30), false);
+        app.handle_mouse(click(50, 21));
+        assert!(app.main_focused);
+    }
+
+    #[test]
+    fn welcome_names_the_version_and_the_cache_folder() {
+        let mut app = app();
+        app.cache_dir = Some("/tmp/c/lazysvn".into());
+        app.welcome();
+        let lines = app.command_lines();
+        assert!(lines.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
+        assert!(lines.contains(&"Cache folder: /tmp/c/lazysvn".to_string()));
+        assert_eq!(app.command_selected, lines.len() - 1);
     }
 
     #[test]

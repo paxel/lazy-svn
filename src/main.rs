@@ -60,6 +60,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     app.reload();
+    // After the first reload, so the startup lines are the newest in the command log.
+    app.welcome();
 
     // ratatui::init installs a panic hook that restores the terminal first.
     let mut terminal = ratatui::init();
@@ -77,7 +79,9 @@ fn main() -> ExitCode {
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App, use_mouse: bool) -> io::Result<()> {
     while !app.quit {
-        app.areas = ui::layout(terminal.draw(|frame| ui::draw(frame, app))?.area);
+        app.follow_journal();
+        let area = terminal.draw(|frame| ui::draw(frame, app))?.area;
+        app.areas = ui::layout(area, app.show_commands);
         // Wake up now and then, so a log page read in the background shows up.
         while !event::poll(Duration::from_millis(100))? {
             if app.tick() {

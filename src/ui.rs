@@ -16,14 +16,29 @@ pub struct Areas {
     pub files: Rect,
     pub log: Rect,
     pub main: Rect,
+    /// The command log under the main pane; empty while it is hidden.
+    pub commands: Rect,
     pub status: Rect,
 }
 
-/// Splits the screen `area` into the panels, the main pane and the status line.
-pub fn layout(area: Rect) -> Areas {
+/// The rows of the command log, borders included: seven lines of text, enough for the
+/// startup lines.
+const COMMANDS_HEIGHT: u16 = 9;
+
+/// Splits the screen `area` into the panels, the main pane, the command log when
+/// `show_commands`, and the status line.
+pub fn layout(area: Rect, show_commands: bool) -> Areas {
     let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-    let [left, main] =
+    let [left, right] =
         Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
+    let (main, commands) = if show_commands {
+        let [main, commands] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(COMMANDS_HEIGHT)])
+                .areas(right);
+        (main, commands)
+    } else {
+        (right, Rect::default())
+    };
     let [info, files, log] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Percentage(50),
@@ -35,16 +50,20 @@ pub fn layout(area: Rect) -> Areas {
         files,
         log,
         main,
+        commands,
         status,
     }
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    let areas = layout(frame.area());
+    let areas = layout(frame.area(), app.show_commands);
     draw_info(frame, app, areas.info);
     draw_files(frame, app, areas.files);
     draw_log(frame, app, areas.log);
     draw_main(frame, app, areas.main);
+    if app.show_commands {
+        draw_commands(frame, app, areas.commands);
+    }
     draw_status(frame, app, areas.status);
     if let Some(popup) = &app.popup {
         draw_popup(frame, app, popup);
@@ -116,11 +135,12 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Panel::Info => 1,
         Panel::Files => 2,
         Panel::Log => 3,
+        Panel::Commands => 4,
     };
     let filter = match panel {
         Panel::Files => app.files_filter.as_str(),
         Panel::Log => app.log_filter.as_str(),
-        Panel::Info => "",
+        Panel::Info | Panel::Commands => "",
     };
     let typing = app.filtering && app.focus == panel;
     let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
@@ -261,6 +281,30 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// The command log: svn commands, their errors in red, and the startup lines. Unfocused,
+/// it keeps its newest line in view.
+fn draw_commands(frame: &mut Frame, app: &App, area: Rect) {
+    let lines = app.command_lines();
+    let items: Vec<ListItem> = lines
+        .iter()
+        .map(|line| {
+            if line.starts_with("  !") {
+                ListItem::new(Line::styled(line.clone(), Style::new().fg(Color::Red)))
+            } else {
+                ListItem::new(Line::raw(line.clone()))
+            }
+        })
+        .collect();
+    let focused = app.focus == Panel::Commands && !app.main_focused;
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.command_selected, inner_rows(area)))
+        .with_selected((focused && !lines.is_empty()).then_some(app.command_selected));
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Commands))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
     let lines: Vec<Line> = match (app.focus, &app.info) {
         (Panel::Info, Some(info)) => vec![
@@ -393,12 +437,36 @@ pub(crate) mod tests {
 
     #[test]
     fn the_layout_splits_left_column_and_main_pane() {
-        let areas = layout(Rect::new(0, 0, 100, 30));
+        let areas = layout(Rect::new(0, 0, 100, 30), true);
         assert_eq!(areas.info, Rect::new(0, 0, 35, 4));
         assert_eq!(areas.files.y, 4);
         assert_eq!(areas.log.bottom(), 29);
-        assert_eq!(areas.main, Rect::new(35, 0, 65, 29));
+        assert_eq!(areas.main, Rect::new(35, 0, 65, 20));
+        assert_eq!(areas.commands, Rect::new(35, 20, 65, 9));
         assert_eq!(areas.status, Rect::new(0, 29, 100, 1));
+        let hidden = layout(Rect::new(0, 0, 100, 30), false);
+        assert_eq!(hidden.main, Rect::new(35, 0, 65, 29));
+        assert_eq!(hidden.commands, Rect::default());
+    }
+
+    #[test]
+    fn the_command_log_shows_commands_errors_and_the_startup_lines() {
+        let mut app = app();
+        app.welcome();
+        let screen = render(&app);
+        assert!(screen.contains("[4] Command log"));
+        assert!(screen.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
+        assert!(screen.contains("Inspired by Jesse Duffield's lazygit"));
+        assert!(screen.contains("svn --version --quiet"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let error_row = (21..28)
+            .find(|&y| buffer[(36, y)].symbol() == " " && buffer[(38, y)].symbol() == "!")
+            .unwrap();
+        assert_eq!(buffer[(38, error_row)].fg, Color::Red);
+        app.show_commands = false;
+        assert!(!render(&app).contains("[4] Command log"));
     }
 
     #[test]
