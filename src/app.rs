@@ -1052,7 +1052,11 @@ impl App {
                     .map_err(|e| e.to_string())
             };
             let lists = BranchLists {
-                branches: read(BranchTab::Branches),
+                // Trunk is listed first, so the working copy can be switched back to it.
+                branches: read(BranchTab::Branches).map(|mut names| {
+                    names.insert(0, crate::branches::TRUNK.to_string());
+                    names
+                }),
                 tags: read(BranchTab::Tags),
             };
             // The receiver is gone when a reload started over.
@@ -1118,7 +1122,36 @@ impl App {
     fn selected_branch_url(&self) -> Option<String> {
         let root = self.branch_root.as_ref()?;
         let name = self.branch_names().get(self.branch_selected)?;
-        Some(crate::branches::url_of(root, self.branch_tab, name))
+        Some(if self.on_trunk_row() {
+            format!("{root}/{}", crate::branches::TRUNK)
+        } else {
+            crate::branches::url_of(root, self.branch_tab, name)
+        })
+    }
+
+    /// Whether the selection is on the trunk row, the first of the Branches tab.
+    fn on_trunk_row(&self) -> bool {
+        !self.browsing
+            && self.branch_tab == BranchTab::Branches
+            && self.branch_selected == 0
+            && self
+                .branch_names()
+                .first()
+                .is_some_and(|n| n == crate::branches::TRUNK)
+    }
+
+    /// The selected branch or tag as the messages name it: `branches/fix`, `trunk`.
+    fn selected_branch_label(&self) -> String {
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        if self.on_trunk_row() {
+            name
+        } else {
+            format!("{}/{name}", self.branch_tab.folder())
+        }
     }
 
     /// How many files have local changes; unversioned files and externals do not count.
@@ -1134,21 +1167,14 @@ impl App {
         let Some(url) = self.selected_branch_target() else {
             return;
         };
-        let name = self
-            .branch_names()
-            .get(self.branch_selected)
-            .cloned()
-            .unwrap_or_default();
+        let label = self.selected_branch_label();
         let along = match self.local_changes() {
             0 => "No local changes.".to_string(),
             1 => "1 local change goes along.".to_string(),
             n => format!("{n} local changes go along."),
         };
         self.popup = Some(Popup::Confirm {
-            question: format!(
-                "Switch the working copy to {}/{name}? {along}",
-                self.branch_tab.folder()
-            ),
+            question: format!("Switch the working copy to {label}? {along}"),
             action: Pending::Switch { url },
         });
     }
@@ -1198,6 +1224,9 @@ impl App {
     /// Asks for the log message of deleting the selected branch. Tags are never deleted,
     /// nor the branch the working copy is on.
     fn ask_delete_branch(&mut self) {
+        if self.on_trunk_row() {
+            return;
+        }
         if self.branch_tab == BranchTab::Tags {
             self.message = Some("Tags cannot be deleted from lazysvn.".to_string());
             return;
@@ -1373,17 +1402,18 @@ impl App {
         let Some(url) = self.selected_branch_url() else {
             return;
         };
-        let name = self
-            .branch_names()
-            .get(self.branch_selected)
-            .cloned()
-            .unwrap_or_default();
-        let source = self.selected_branch_target();
+        let label = self.selected_branch_label();
+        // Trunk's log is only shown: nothing is merged from it.
+        let source = if self.on_trunk_row() {
+            None
+        } else {
+            self.selected_branch_target()
+        };
         self.open_log(LogTarget {
             merge_source: source.clone(),
             arg: url,
             wc_path: None,
-            label: format!("{}/{name}", self.branch_tab.folder()),
+            label,
         });
         if let Some(source) = source {
             match self.svn.eligible(&source) {
@@ -1435,6 +1465,9 @@ impl App {
 
     /// Asks before merging the selected branch, naming how many revisions come in.
     fn ask_merge_branch(&mut self) {
+        if self.on_trunk_row() {
+            return;
+        }
         let Some(source) = self.selected_branch_target() else {
             return;
         };
@@ -4427,6 +4460,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_trunk_row_switches_back_and_shows_trunks_log_only() {
+        let mut app = with_branches();
+        app.info = Some(Info {
+            url: "file:///nonexistent/branches/fix/src".into(),
+            relative_url: "^/branches/fix/src".into(),
+            ..trunk()
+        });
+        app.branch_lists.branches = Ok(vec!["trunk".into(), "fix".into()]);
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Confirm {
+                question: "Switch the working copy to trunk? No local changes.".into(),
+                action: Pending::Switch {
+                    url: "file:///nonexistent/trunk/src".into()
+                }
+            })
+        );
+        app.popup = None;
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('M')));
+        assert_eq!(app.popup, None);
+        assert_eq!(app.message, None);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.log_target,
+            Some(LogTarget {
+                merge_source: None,
+                arg: "file:///nonexistent/trunk".into(),
+                wc_path: None,
+                label: "trunk".into()
+            })
+        );
+    }
+
+    #[test]
     fn n_opens_a_new_branch_popup_that_needs_a_name_and_a_message() {
         let mut app = with_branches();
         app.add_log_page(Ok(vec![entry(7)]));
@@ -4620,7 +4689,13 @@ pub(crate) mod tests {
         while app.branches_loading() {
             app.tick();
         }
-        assert_eq!(app.branch_lists, BranchLists::default());
+        assert_eq!(
+            app.branch_lists,
+            BranchLists {
+                branches: Ok(vec!["trunk".into()]),
+                tags: Ok(Vec::new()),
+            }
+        );
         assert!(
             app.command_lines()
                 .iter()

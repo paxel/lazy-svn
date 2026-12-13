@@ -385,6 +385,7 @@ fn space_switches_to_a_branch_and_takes_the_local_changes_along() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Char('y'));
     assert_eq!(app.message, None);
@@ -392,6 +393,18 @@ fn space_switches_to_a_branch_and_takes_the_local_changes_along() {
         app.info.as_ref().unwrap().url,
         format!("{root}/branches/fix")
     );
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "local\n"
+    );
+
+    read_branches(&mut app);
+    assert_eq!(app.branch_names(), ["trunk", "fix"]);
+    app.branch_selected = 0;
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(app.info.as_ref().unwrap().url, format!("{root}/trunk"));
     assert_eq!(
         std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
         "local\n"
@@ -421,7 +434,7 @@ fn n_creates_a_branch_and_switches_but_a_tag_stays_put() {
         format!("{root}/branches/next")
     );
     read_branches(&mut app);
-    assert_eq!(app.branch_names(), ["fix", "next"]);
+    assert_eq!(app.branch_names(), ["trunk", "fix", "next"]);
 
     press(&mut app, KeyCode::Char(']'));
     press(&mut app, KeyCode::Char('n'));
@@ -451,12 +464,13 @@ fn d_deletes_a_branch_on_the_server() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char('d'));
     type_text(&mut app, "Remove fix");
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.message, None);
     read_branches(&mut app);
-    assert!(app.branch_names().is_empty());
+    assert_eq!(app.branch_names(), ["trunk"]);
 }
 
 #[test]
@@ -615,6 +629,7 @@ fn shift_m_merges_the_chosen_revisions_of_a_branch() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Enter);
     while app.log_is_loading() {
         app.tick();
@@ -645,6 +660,7 @@ fn a_merge_into_mixed_revisions_offers_an_update_first() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Enter);
     while app.log_is_loading() {
         app.tick();
@@ -676,6 +692,7 @@ fn shift_m_on_a_branch_merges_all_of_it_after_naming_the_count() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char('M'));
     let Some(lazy_svn::app::Popup::Confirm { question, .. }) = &app.popup else {
         panic!("no confirmation: {:?}", app.message);
