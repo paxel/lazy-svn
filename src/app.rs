@@ -795,6 +795,22 @@ impl App {
         }
     }
 
+    /// Shows who last changed each line of the selected file in the main pane, focused
+    /// for scrolling.
+    fn blame(&mut self) {
+        let Some(target) = self.history_target() else {
+            return;
+        };
+        match self.svn.blame(&target.arg) {
+            Ok(text) => {
+                self.main = text.lines().map(str::to_string).collect();
+                self.main_scroll = 0;
+                self.main_focused = true;
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
     /// Shows the history of the selected file in the Log, in place of the working copy's.
     fn open_history(&mut self) {
         let Some(target) = self.history_target() else {
@@ -1279,6 +1295,7 @@ impl App {
             KeyCode::Char('m') => self.ask_rename(),
             KeyCode::Char('i') => self.ask_ignore(),
             KeyCode::Char('L') => self.open_history(),
+            KeyCode::Char('b') => self.blame(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
@@ -1522,10 +1539,10 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  L: history  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
-                "j/k: select  Enter/l: scroll the diff  L: history  Esc: back to the revisions"
+                "j/k: select  Enter/l: scroll the diff  L: history  b: blame  Esc: back to the revisions"
             }
             Panel::Log => {
                 "j/k: select  Enter: changed files  l: details  /: filter  R: read the log again  u: update"
@@ -2712,6 +2729,18 @@ pub(crate) mod tests {
         });
         app.add_log_page(Ok(vec![entry(2)]));
         assert!(app.log_store.as_ref().unwrap().read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn b_blames_only_a_file_or_a_changed_path() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('b')));
+        assert_eq!(app.message, None);
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('b')));
+        assert!(app.message.is_some());
+        assert!(app.command_lines().iter().any(|l| l == "svn blame -- a"));
+        assert!(!app.main_focused);
     }
 
     #[test]

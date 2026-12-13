@@ -319,6 +319,11 @@ impl Svn {
         self.run(&with_paths(&["commit", "-m", message, "--"], paths))
     }
 
+    /// Each line of `target` with the revision and author that last changed it.
+    pub fn blame(&self, target: &str) -> Result<String> {
+        self.run(&["blame", "--", target])
+    }
+
     /// What revision `revision` changed in `target`, a URL with a peg revision.
     pub fn diff_change(&self, revision: u64, target: &str) -> Result<String> {
         let change = revision.to_string();

@@ -283,3 +283,39 @@ fn a_files_history_lists_only_its_revisions() {
     }
     assert_eq!(app.log.len(), 4);
 }
+
+#[test]
+fn b_shows_who_changed_each_line() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let f = Fixture::new();
+    f.write("a.txt", "first\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "first\nsecond\n");
+    f.svn(&["commit", "-q", "-m", "Grow a"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    app.handle_key(KeyEvent::from(KeyCode::Char('A')));
+    app.file_selected = app.files.iter().position(|f| f.path == "a.txt").unwrap();
+    app.handle_key(KeyEvent::from(KeyCode::Char('b')));
+    assert_eq!(app.message, None);
+    assert!(app.main_focused);
+    let lines: Vec<String> = app
+        .main
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].starts_with("2 ") && lines[0].ends_with(" first"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].starts_with("3 ") && lines[1].ends_with(" second"),
+        "{lines:?}"
+    );
+}
