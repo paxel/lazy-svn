@@ -435,7 +435,7 @@ pub(crate) mod tests {
         assert!(screen.contains("[3] Log"));
         assert!(screen.contains("^/trunk"));
         assert!(screen.contains("URL:        file:///r/trunk"));
-        assert!(screen.contains("q: quit"));
+        assert!(screen.contains("C: cleanup"));
     }
 
     #[test]
