@@ -20,7 +20,12 @@ use ratatui::crossterm::execute;
 
 /// A lazygit-style terminal UI for Subversion.
 #[derive(Parser)]
-#[command(name = "lazysvn", version, about)]
+#[command(
+    name = "lazysvn",
+    version,
+    about,
+    after_help = "Inspired by Jesse Duffield's lazygit: https://github.com/jesseduffield/lazygit"
+)]
 struct Cli {
     /// The Subversion working copy.
     #[arg(default_value = ".")]
@@ -174,6 +179,12 @@ mod tests {
                 .unwrap()
                 .no_mouse
         );
+    }
+
+    #[test]
+    fn the_help_credits_lazygit() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Inspired by Jesse Duffield's lazygit"));
     }
 
     #[test]
