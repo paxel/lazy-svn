@@ -6,7 +6,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, CopyField, Panel, Popup, RevisionPaths, inner_rows, list_offset};
+use crate::app::{
+    App, CheckoutField, CopyField, Panel, Popup, RevisionPaths, inner_rows, list_offset,
+};
 use crate::branches::BranchTab;
 use crate::svn::Item;
 
@@ -110,9 +112,16 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             path,
         } => {
             let typing = !path.is_empty();
-            let mut lines = vec![Line::from(format!("Path: {path}▏")), Line::raw("")];
-            // The rows left under the path line; the entries scroll with the selection.
-            let rows = inner_rows(area).saturating_sub(2);
+            let mut lines = vec![
+                Line::from(format!("Path: {path}▏")),
+                Line::styled(
+                    "Tab: check out a URL into a new working copy",
+                    Style::new().fg(Color::Gray),
+                ),
+                Line::raw(""),
+            ];
+            // The rows left under the path lines; the entries scroll with the selection.
+            let rows = inner_rows(area).saturating_sub(3);
             if entries.is_empty() {
                 lines.push(Line::styled(
                     "No recent working copies.",
@@ -136,6 +145,98 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             );
             let block = Block::bordered()
                 .title(" Switch working copy ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Checkout {
+            url,
+            target,
+            field,
+            export,
+        } => {
+            let cursor = |on: CheckoutField| if *field == on { "▏" } else { "" };
+            let kind = if *export {
+                "checkout  [export]: only the files"
+            } else {
+                "[checkout]  export: only the files"
+            };
+            let lines = vec![
+                Line::from(format!("URL:   {url}{}", cursor(CheckoutField::Url))),
+                Line::from(format!("Into:  {target}{}", cursor(CheckoutField::Target))),
+                Line::from(format!("As:    {kind}{}", cursor(CheckoutField::Kind))),
+            ];
+            let block = Block::bordered()
+                .title(" Check out or export ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Import {
+            into,
+            path,
+            message,
+            on_message,
+        } => {
+            let cursor = |on: bool| if *on_message == on { "▏" } else { "" };
+            let lines = vec![
+                Line::from(format!("Folder:  {path}{}", cursor(false))),
+                Line::from(format!("Message: {message}{}", cursor(true))),
+                Line::raw(""),
+                Line::from(format!("To:      {}", crate::app::import_url(into, path))),
+            ];
+            let block = Block::bordered()
+                .title(" Import a local folder ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Properties {
+            target,
+            local,
+            props,
+            selected,
+            new_name,
+        } => {
+            let mut lines: Vec<Line> = Vec::new();
+            if props.is_empty() {
+                lines.push(Line::styled("No properties.", Style::new().fg(Color::Gray)));
+            }
+            // A few rows of names; the rest of the popup shows the selected value in full.
+            let rows = inner_rows(area).saturating_sub(2).min(4);
+            lines.extend(
+                props
+                    .iter()
+                    .enumerate()
+                    .skip(list_offset(*selected, rows))
+                    .take(usize::from(rows))
+                    .map(|(i, p)| {
+                        let mut values = p.value.lines();
+                        let first = values.next().unwrap_or_default();
+                        let more = if values.next().is_some() { " …" } else { "" };
+                        let text = format!("{} = {first}{more}", p.name);
+                        if i == *selected && new_name.is_none() {
+                            Line::styled(text, selection_style())
+                        } else {
+                            Line::raw(text)
+                        }
+                    }),
+            );
+            if let Some(name) = new_name {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(format!("New property: {name}▏")));
+            } else if let Some(property) = props.get(*selected) {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    format!("{}:", property.name),
+                    Style::new().fg(Color::Gray),
+                ));
+                lines.extend(property.value.lines().map(|l| Line::raw(l.to_string())));
+            }
+            let title = if *local {
+                format!(" Properties of {target} ")
+            } else {
+                format!(" Properties of {target}, read-only ")
+            };
+            let block = Block::bordered()
+                .title(title)
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
@@ -309,8 +410,13 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         (false, false) => format!(" [{number}] {name} /{filter} "),
         (true, false) => format!(" [{number}] {name} "),
     };
-    let block = if panel == Panel::Branches {
-        Block::bordered().title(branch_tabs(number, app.branch_tab))
+    let block = if panel == Panel::Branches && app.browsing {
+        let path = format!(" /{} ", app.browse.path);
+        Block::bordered()
+            .title(branch_tabs(number, app))
+            .title_bottom(path)
+    } else if panel == Panel::Branches {
+        Block::bordered().title(branch_tabs(number, app))
     } else {
         Block::bordered().title(title)
     };
@@ -321,10 +427,11 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
     }
 }
 
-/// The title of the Branches panel: both tabs, the shown one highlighted.
-fn branch_tabs(number: u8, shown: BranchTab) -> Line<'static> {
-    let tab = |tab: BranchTab, name: &'static str| {
-        if tab == shown {
+/// The title of the Branches panel: its three tabs, the shown one highlighted, and the
+/// browser's revision when it is not HEAD.
+fn branch_tabs(number: u8, app: &App) -> Line<'static> {
+    let tab = |shown: bool, name: String| {
+        if shown {
             Span::styled(
                 name,
                 Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
@@ -333,11 +440,18 @@ fn branch_tabs(number: u8, shown: BranchTab) -> Line<'static> {
             Span::raw(name)
         }
     };
+    let browse = match app.browse.revision {
+        Some(revision) => format!("Browse @{revision}"),
+        None => "Browse".to_string(),
+    };
+    let on = |t: BranchTab| !app.browsing && app.branch_tab == t;
     Line::from(vec![
         Span::raw(format!(" [{number}] ")),
-        tab(BranchTab::Branches, "Branches"),
+        tab(on(BranchTab::Branches), "Branches".into()),
         Span::raw(" - "),
-        tab(BranchTab::Tags, "Tags"),
+        tab(on(BranchTab::Tags), "Tags".into()),
+        Span::raw(" - "),
+        tab(app.browsing, browse),
         Span::raw(" "),
     ])
 }
@@ -375,6 +489,7 @@ fn item_color(item: &Item) -> Color {
         | Item::Conflicted
         | Item::TreeConflict
         | Item::Obstructed => Color::Red,
+        Item::External => Color::Cyan,
         Item::Unversioned | Item::Other(_) => Color::Gray,
         Item::Normal => Color::Reset,
     }
@@ -414,8 +529,43 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// The browser's folder: folders in blue with a trailing `/`, then why it is empty.
+fn draw_browse(frame: &mut Frame, app: &App, area: Rect) {
+    let items: Vec<ListItem> = match &app.browse.entries {
+        Err(e) => vec![ListItem::new(Line::styled(
+            e.lines().next().unwrap_or_default().to_string(),
+            Style::new().fg(Color::Gray),
+        ))],
+        Ok(entries) => entries
+            .iter()
+            .map(|e| {
+                if e.folder {
+                    ListItem::new(Line::styled(
+                        format!("{}/", e.name),
+                        Style::new().fg(Color::Blue),
+                    ))
+                } else {
+                    ListItem::new(e.name.clone())
+                }
+            })
+            .collect(),
+    };
+    let shown = app.browse.shown();
+    let selected = (!shown.is_empty()).then_some(app.browse.selected);
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.browse.selected, inner_rows(area)))
+        .with_selected(selected);
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Branches))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 /// The branches or tags of the project, or why there are none.
 fn draw_branches(frame: &mut Frame, app: &App, area: Rect) {
+    if app.browsing {
+        return draw_browse(frame, app, area);
+    }
     let note = |text: String| {
         vec![ListItem::new(Line::styled(
             text,
@@ -894,10 +1044,84 @@ pub(crate) mod tests {
             tags: Err("svn: E170000: URL 'file:///r/tags' doesn't exist".into()),
         };
         let screen = render(&app);
-        assert!(screen.contains("[3] Branches - Tags"));
+        assert!(screen.contains("[3] Branches - Tags - Browse"));
         assert!(screen.contains("fix-login"));
         app.branch_tab = BranchTab::Tags;
         assert!(render(&app).contains("E170000"));
+    }
+
+    #[test]
+    fn the_properties_popup_shows_the_selected_value_in_full() {
+        let mut app = app();
+        let property = |name: &str, value: &str| crate::svn::Property {
+            name: name.into(),
+            value: value.into(),
+        };
+        app.popup = Some(Popup::Properties {
+            target: "file:///r/trunk@3".into(),
+            local: false,
+            props: vec![
+                property("svn:externals", "^/lib ext\n^/tools tools\n"),
+                property("owner", "me"),
+            ],
+            selected: 0,
+            new_name: None,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Properties of file:///r/trunk@3, read-only"));
+        assert!(screen.contains("svn:externals = ^/lib ext …"));
+        assert!(screen.contains("owner = me"));
+        assert!(screen.contains("^/tools tools"));
+        if let Some(Popup::Properties { new_name, .. }) = &mut app.popup {
+            *new_name = Some("svn:eol".into());
+        }
+        assert!(render(&app).contains("New property: svn:eol"));
+    }
+
+    #[test]
+    fn the_import_popup_names_the_folder_it_makes() {
+        let mut app = app();
+        app.popup = Some(Popup::Import {
+            into: "file:///r/trunk".into(),
+            path: "/home/me/project/".into(),
+            message: "Import".into(),
+            on_message: true,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Import a local folder"));
+        assert!(screen.contains("Folder:  /home/me/project/"));
+        assert!(screen.contains("Message: Import▏"));
+        assert!(screen.contains("To:      file:///r/trunk/project"));
+    }
+
+    #[test]
+    fn the_checkout_popup_shows_its_three_lines() {
+        let mut app = app();
+        app.popup = Some(Popup::Checkout {
+            url: "file:///r/trunk".into(),
+            target: "/home/me/trunk".into(),
+            field: CheckoutField::Kind,
+            export: true,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Check out or export"));
+        assert!(screen.contains("URL:   file:///r/trunk"));
+        assert!(screen.contains("Into:  /home/me/trunk"));
+        assert!(screen.contains("checkout  [export]"));
+    }
+
+    #[test]
+    fn the_browser_shows_its_folder_revision_and_path() {
+        let mut app = app();
+        app.browsing = true;
+        app.browse.path = "trunk".into();
+        app.browse.revision = Some(12);
+        app.browse.entries = Ok(crate::browse::entries("src/\nREADME\n"));
+        let screen = render(&app);
+        assert!(screen.contains("Browse @12"));
+        assert!(screen.contains("src/"));
+        assert!(screen.contains("README"));
+        assert!(screen.contains("/trunk"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use ratatui::layout::{Position, Rect};
 use crate::branches::BranchTab;
 use crate::cache::LogStore;
 use crate::recent::{self, Recent};
-use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Svn, SvnError};
+use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Property, Svn, SvnError};
 use crate::ui::Areas;
 
 /// How many log entries one `svn log` call reads.
@@ -130,6 +130,15 @@ pub enum CopyField {
     Source,
 }
 
+/// The line of the checkout popup that takes the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutField {
+    Url,
+    Target,
+    /// Checkout or export.
+    Kind,
+}
+
 /// A window over the panels that takes the keys while it is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
@@ -166,12 +175,61 @@ pub enum Popup {
     Ignore { folder: String, pattern: String },
     /// The new path of a file being renamed or moved.
     Rename { from: String, to: String },
+    /// A URL to check out into a new working copy, or to export to a folder.
+    Checkout {
+        url: String,
+        target: String,
+        field: CheckoutField,
+        /// Only write the files: `svn export`.
+        export: bool,
+    },
+    /// A local folder to import into the server folder `into`, as a new folder named
+    /// like the local one.
+    Import {
+        into: String,
+        path: String,
+        message: String,
+        /// The log message takes the keys, not the path.
+        on_message: bool,
+    },
+    /// The properties of a file or folder: of the working copy, which can be changed, or
+    /// on the server, read-only.
+    Properties {
+        /// A working-copy path, or a URL on the server.
+        target: String,
+        /// `target` is in the working copy: the properties can be changed.
+        local: bool,
+        props: Vec<Property>,
+        selected: usize,
+        /// The name of a new property being typed.
+        new_name: Option<String>,
+    },
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
         entries: Vec<std::path::PathBuf>,
         selected: usize,
         path: String,
     },
+}
+
+/// A property value being edited in the editor; it is set when the editor exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyEdit {
+    pub path: String,
+    pub name: String,
+    /// The file the editor has open, holding the value.
+    pub file: std::path::PathBuf,
+    /// The value before the edit.
+    pub before: String,
+}
+
+/// The value the editor left in a property's file: the editor's final newline is dropped
+/// when the value had none before.
+pub fn edited_value(before: &str, after: &str) -> String {
+    match after.strip_suffix('\n') {
+        Some(stripped) if !before.ends_with('\n') => stripped.to_string(),
+        _ => after.to_string(),
+    }
 }
 
 /// A program that needs the terminal for itself; the UI is left while it runs.
@@ -196,6 +254,19 @@ pub fn editor_command(editor: Option<String>, visual: Option<String>) -> Vec<Str
     } else {
         words
     }
+}
+
+/// The name of the folder an import of the local folder `path` makes: the local one's.
+pub fn import_name(path: &str) -> String {
+    std::path::Path::new(path.trim().trim_end_matches(['/', '\\']))
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The URL an import of the local folder `path` into the server folder `into` makes.
+pub fn import_url(into: &str, path: &str) -> String {
+    format!("{}/{}", into.trim_end_matches('/'), import_name(path))
 }
 
 /// What a key did to a one-line text being typed.
@@ -289,6 +360,11 @@ pub struct App {
     pub popup: Option<Popup>,
     /// A program to run outside the UI, taken by the main loop.
     pub external: Option<External>,
+    /// The property whose value the editor has open.
+    pub property_edit: Option<PropertyEdit>,
+    /// A checkout that svn runs again on the terminal for a login: lazysvn switches to it
+    /// once it is a working copy.
+    pub checkout_target: Option<std::path::PathBuf>,
     pub log: Vec<LogEntry>,
     pub log_selected: usize,
     /// Text the Files list is filtered by, ignoring case; empty shows every file.
@@ -316,6 +392,9 @@ pub struct App {
     pub branch_tab: BranchTab,
     pub branch_lists: BranchLists,
     pub branch_selected: usize,
+    /// The Branches panel shows its third tab, the repository browser.
+    pub browsing: bool,
+    pub browse: crate::browse::Browse,
     /// The revisions of the open branch's log not merged into the working copy yet.
     pub eligible: BTreeSet<u64>,
     /// Revisions of the open branch's log marked with Space, to merge together.
@@ -364,6 +443,8 @@ impl App {
             marks: BTreeSet::new(),
             popup: None,
             external: None,
+            property_edit: None,
+            checkout_target: None,
             log: Vec::new(),
             log_selected: 0,
             files_filter: String::new(),
@@ -380,6 +461,8 @@ impl App {
             branch_lists: BranchLists::default(),
             branch_selected: 0,
             branches_loading: None,
+            browsing: false,
+            browse: crate::browse::Browse::default(),
             eligible: BTreeSet::new(),
             log_marks: BTreeSet::new(),
             saved_history: None,
@@ -499,6 +582,8 @@ impl App {
         svn.journal()
             .push(format!("── switched to {} ──", path.display()));
         self.svn = svn;
+        // The browser's folder may not exist in the other working copy's repository.
+        self.browse = crate::browse::Browse::default();
         self.marks.clear();
         self.files_filter.clear();
         self.log_filter.clear();
@@ -536,6 +621,7 @@ impl App {
                     .min(entries.len().saturating_sub(1))
             }
             KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Tab => return self.open_checkout(String::new(), String::new()),
             KeyCode::Backspace => {
                 path.pop();
             }
@@ -546,6 +632,366 @@ impl App {
             entries,
             selected,
             path,
+        });
+    }
+
+    /// The folder a new working copy goes into by default: the one the working copy is in.
+    fn checkout_base(&self) -> std::path::PathBuf {
+        let dir = self.svn.dir();
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        dir.parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(dir)
+    }
+
+    /// Opens the checkout popup for `url`, into a folder `name` next to the working copy.
+    fn open_checkout(&mut self, url: String, name: String) {
+        let base = self.checkout_base();
+        let target = if name.is_empty() {
+            format!("{}{}", base.display(), std::path::MAIN_SEPARATOR)
+        } else {
+            base.join(name).display().to_string()
+        };
+        let field = if url.is_empty() {
+            CheckoutField::Url
+        } else {
+            CheckoutField::Target
+        };
+        self.popup = Some(Popup::Checkout {
+            url,
+            target,
+            field,
+            export: false,
+        });
+    }
+
+    /// `o` in the browser: checks out or exports the selected folder, at the browser's
+    /// revision.
+    fn ask_checkout(&mut self) {
+        match self.selected_browse_entry() {
+            Some((url, entry)) if entry.folder => {
+                let url = crate::browse::pinned(&url, self.browse.revision);
+                self.open_checkout(url, entry.name)
+            }
+            Some(_) => self.message = Some("Select a folder to check out or export.".into()),
+            None => {}
+        }
+    }
+
+    /// Checks `url` out into `target` and switches lazysvn to it, or only exports it.
+    /// A relative `target` is taken from the folder the working copy is in.
+    fn checkout(&mut self, url: &str, target: &str, export: bool) {
+        let path = self.checkout_base().join(target);
+        let target = path.display().to_string();
+        let result = if export {
+            self.svn.export(url, &target)
+        } else {
+            self.svn.checkout(url, &target)
+        };
+        match result {
+            Ok(_) if export => self.message = Some(format!("Exported to {target}.")),
+            Ok(_) => self.switch_to(path),
+            Err(e) => {
+                self.after_change::<String>(Err(e));
+                if !export && self.external.is_some() {
+                    self.checkout_target = Some(path);
+                }
+            }
+        }
+    }
+
+    fn handle_checkout_key(
+        &mut self,
+        mut url: String,
+        mut target: String,
+        mut field: CheckoutField,
+        mut export: bool,
+        key: KeyEvent,
+    ) {
+        match (key.code, field) {
+            (KeyCode::Esc, _) => return,
+            (KeyCode::Tab, CheckoutField::Url) => field = CheckoutField::Target,
+            (KeyCode::Tab, CheckoutField::Target) => field = CheckoutField::Kind,
+            (KeyCode::Tab, CheckoutField::Kind) => field = CheckoutField::Url,
+            (KeyCode::Enter, _) if url.trim().is_empty() => {
+                self.message = Some("Type the URL to check out first.".into());
+            }
+            (KeyCode::Enter, _) if target.trim().is_empty() => {
+                self.message = Some("Type the target folder first.".into());
+            }
+            (KeyCode::Enter, _) => return self.checkout(url.trim(), target.trim(), export),
+            (_, CheckoutField::Kind) => {
+                if matches!(
+                    key.code,
+                    KeyCode::Char(' ' | 'h' | 'l') | KeyCode::Left | KeyCode::Right
+                ) {
+                    export = !export;
+                }
+            }
+            (_, CheckoutField::Url) => {
+                type_into(&mut url, key);
+            }
+            (_, CheckoutField::Target) => {
+                type_into(&mut target, key);
+            }
+        }
+        self.popup = Some(Popup::Checkout {
+            url,
+            target,
+            field,
+            export,
+        });
+    }
+
+    /// `I` in the browser: asks for a local folder and a log message to import into the
+    /// selected folder, or into the folder shown when no folder is selected.
+    fn ask_import(&mut self) {
+        let Some(root) = self.info.as_ref().map(|i| i.root.clone()) else {
+            return;
+        };
+        let into = match self.selected_browse_entry() {
+            Some((url, entry)) if entry.folder => url,
+            _ => crate::browse::url(&root, &self.browse.path),
+        };
+        self.popup = Some(Popup::Import {
+            into,
+            path: format!(
+                "{}{}",
+                self.checkout_base().display(),
+                std::path::MAIN_SEPARATOR
+            ),
+            message: String::new(),
+            on_message: false,
+        });
+    }
+
+    /// Imports the local folder `path` into `into`, as a folder named like `path`.
+    fn import(&mut self, into: &str, path: &str, message: &str) {
+        let local = self.checkout_base().join(path);
+        if !local.is_dir() {
+            self.message = Some(format!("{} is not a folder.", local.display()));
+            return;
+        }
+        let url = import_url(into, path);
+        let result = self.svn.import(&local.display().to_string(), &url, message);
+        self.after_change(result);
+    }
+
+    fn handle_import_key(
+        &mut self,
+        into: String,
+        mut path: String,
+        mut message: String,
+        mut on_message: bool,
+        key: KeyEvent,
+    ) {
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Tab => on_message = !on_message,
+            KeyCode::Enter if import_name(&path).is_empty() => {
+                self.message = Some("Type the local folder first.".into());
+            }
+            KeyCode::Enter if message.trim().is_empty() => {
+                self.message = Some("Type a log message first.".into());
+            }
+            KeyCode::Enter => return self.import(&into, path.trim(), &message),
+            _ if on_message => {
+                type_into(&mut message, key);
+            }
+            _ => {
+                type_into(&mut path, key);
+            }
+        }
+        self.popup = Some(Popup::Import {
+            into,
+            path,
+            message,
+            on_message,
+        });
+    }
+
+    /// `p`: the properties of the selected file or folder; in the browser, of the selected
+    /// entry on the server, read-only.
+    fn ask_properties(&mut self) {
+        match self.focus {
+            Panel::Files => {
+                if let Some(path) = self.selected_file().map(|f| f.path.clone()) {
+                    self.open_properties(path, true, 0);
+                }
+            }
+            Panel::Branches if self.browsing => {
+                if let Some((url, _)) = self.selected_browse_entry() {
+                    let target = crate::browse::pinned(&url, self.browse.revision);
+                    self.open_properties(target, false, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads the properties of `target` and shows them, `selected` selected.
+    fn open_properties(&mut self, target: String, local: bool, selected: usize) {
+        match self.svn.properties(&target) {
+            Ok(props) => {
+                let selected = selected.min(props.len().saturating_sub(1));
+                self.popup = Some(Popup::Properties {
+                    target,
+                    local,
+                    props,
+                    selected,
+                    new_name: None,
+                });
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
+    /// Opens the value of property `name` of `path` in the editor.
+    fn edit_property(&mut self, path: String, name: String, before: String) {
+        let safe: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let file = std::env::temp_dir().join(format!("lazysvn-{}-{safe}.txt", std::process::id()));
+        if let Err(e) = std::fs::write(&file, &before) {
+            self.message = Some(format!("cannot write {}: {e}", file.display()));
+            return;
+        }
+        self.external = Some(External::Edit { path: file.clone() });
+        self.property_edit = Some(PropertyEdit {
+            path,
+            name,
+            file,
+            before,
+        });
+    }
+
+    /// After a program outside the UI: sets the property value the editor changed, reads
+    /// the working copy again, and shows the properties again.
+    pub fn after_external(&mut self) {
+        if let Some(path) = self.checkout_target.take()
+            && path.join(".svn").is_dir()
+        {
+            return self.switch_to(path);
+        }
+        let Some(edit) = self.property_edit.take() else {
+            return self.reload();
+        };
+        let after = std::fs::read_to_string(&edit.file);
+        // The file was only a place for the editor; it is not needed any more.
+        let _ = std::fs::remove_file(&edit.file);
+        let result = match after {
+            Ok(after) => {
+                let value = edited_value(&edit.before, &after);
+                if value == edit.before {
+                    Ok(String::new())
+                } else {
+                    self.svn
+                        .set_property(&edit.name, &value, &edit.path)
+                        .map_err(|e| e.to_string())
+                }
+            }
+            Err(e) => Err(format!("cannot read {}: {e}", edit.file.display())),
+        };
+        self.reload();
+        let error = result.err();
+        self.open_properties(edit.path, true, 0);
+        if let Some(Popup::Properties {
+            props, selected, ..
+        }) = &mut self.popup
+        {
+            *selected = props
+                .iter()
+                .position(|p| p.name == edit.name)
+                .unwrap_or_default();
+        }
+        if error.is_some() {
+            self.message = error;
+        }
+    }
+
+    fn handle_properties_key(
+        &mut self,
+        target: String,
+        local: bool,
+        props: Vec<Property>,
+        mut selected: usize,
+        new_name: Option<String>,
+        key: KeyEvent,
+    ) {
+        if let Some(mut name) = new_name {
+            let reopen = |name| Popup::Properties {
+                target: target.clone(),
+                local,
+                props: props.clone(),
+                selected,
+                new_name: name,
+            };
+            match type_into(&mut name, key) {
+                Typed::Esc => self.popup = Some(reopen(None)),
+                Typed::Enter if name.trim().is_empty() || name.contains(char::is_whitespace) => {
+                    self.message = Some("Type a property name without spaces.".into());
+                    self.popup = Some(reopen(Some(name)));
+                }
+                Typed::Enter => {
+                    let before = props
+                        .iter()
+                        .find(|p| p.name == name.trim())
+                        .map(|p| p.value.clone())
+                        .unwrap_or_default();
+                    self.edit_property(target, name.trim().to_string(), before);
+                }
+                Typed::Edited => self.popup = Some(reopen(Some(name))),
+            }
+            return;
+        }
+        let changes = matches!(key.code, KeyCode::Char('a' | 'e' | 'd') | KeyCode::Enter);
+        if changes && !local {
+            self.message = Some("Properties on the server are read-only here.".into());
+        } else {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    selected = selected
+                        .saturating_add(1)
+                        .min(props.len().saturating_sub(1))
+                }
+                KeyCode::Char('k') | KeyCode::Up => selected = selected.saturating_sub(1),
+                KeyCode::Char('a') => {
+                    self.popup = Some(Popup::Properties {
+                        target,
+                        local,
+                        props,
+                        selected,
+                        new_name: Some(String::new()),
+                    });
+                    return;
+                }
+                KeyCode::Char('e') | KeyCode::Enter => {
+                    if let Some(p) = props.get(selected) {
+                        return self.edit_property(target, p.name.clone(), p.value.clone());
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(p) = props.get(selected) {
+                        let result = self.svn.delete_property(&p.name, &target);
+                        self.reload();
+                        self.open_properties(target, local, selected);
+                        if let Err(e) = result {
+                            self.message = Some(e.to_string());
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.popup = Some(Popup::Properties {
+            target,
+            local,
+            props,
+            selected,
+            new_name: None,
         });
     }
 
@@ -580,6 +1026,10 @@ impl App {
         self.log_store = self.open_log_store();
         self.load_stored_log();
         self.read_branches();
+        self.browse.read = false;
+        if self.browsing {
+            self.read_browse();
+        }
         self.show_selected();
     }
 
@@ -671,11 +1121,11 @@ impl App {
         Some(crate::branches::url_of(root, self.branch_tab, name))
     }
 
-    /// How many files have local changes; unversioned files do not count.
+    /// How many files have local changes; unversioned files and externals do not count.
     fn local_changes(&self) -> usize {
         self.files
             .iter()
-            .filter(|f| !matches!(f.item, Item::Normal | Item::Unversioned))
+            .filter(|f| !matches!(f.item, Item::Normal | Item::Unversioned | Item::External))
             .count()
     }
 
@@ -787,14 +1237,135 @@ impl App {
         }
     }
 
-    /// Shows the other tab of the Branches panel.
-    fn switch_branch_tab(&mut self) {
+    /// Shows the next tab of the Branches panel, or the one before: Branches, Tags and
+    /// Browse, round.
+    fn cycle_branch_tab(&mut self, forward: bool) {
         if self.focus != Panel::Branches {
             return;
         }
-        self.branch_tab = self.branch_tab.other();
+        match (self.browsing, self.branch_tab, forward) {
+            (true, _, true) => {
+                self.browsing = false;
+                self.branch_tab = BranchTab::Branches;
+            }
+            (true, _, false) => {
+                self.browsing = false;
+                self.branch_tab = BranchTab::Tags;
+            }
+            (false, BranchTab::Tags, true) | (false, BranchTab::Branches, false) => {
+                self.browsing = true;
+            }
+            (false, tab, _) => self.branch_tab = tab.other(),
+        }
         self.branch_selected = 0;
+        if self.browsing && !self.browse.read {
+            self.read_browse();
+        }
         self.show_selected();
+    }
+
+    /// Reads the folder the browser shows, at its revision.
+    fn read_browse(&mut self) {
+        let Some(root) = self.info.as_ref().map(|i| i.root.clone()) else {
+            return;
+        };
+        let url = crate::browse::url(&root, &self.browse.path);
+        let target = crate::browse::pinned(&url, self.browse.revision);
+        self.browse.entries = self
+            .svn
+            .list(&target)
+            .map(|text| crate::browse::entries(&text))
+            .map_err(|e| e.to_string());
+        self.browse.read = true;
+        self.browse.selected = self
+            .browse
+            .selected
+            .min(self.browse.shown().len().saturating_sub(1));
+    }
+
+    /// The URL of the selected entry of the browser, without a revision, and the entry.
+    pub fn selected_browse_entry(&self) -> Option<(String, crate::browse::Entry)> {
+        let root = &self.info.as_ref()?.root;
+        let entry = self.browse.selected_entry()?.clone();
+        Some((
+            crate::browse::url(root, &self.browse.child(&entry.name)),
+            entry,
+        ))
+    }
+
+    /// What the main pane shows for the browser's selection: a file's content, or a
+    /// folder's URL.
+    fn browse_view(&mut self) -> Vec<String> {
+        let Some((url, entry)) = self.selected_browse_entry() else {
+            return Vec::new();
+        };
+        if entry.folder {
+            return vec![url];
+        }
+        let target = crate::browse::pinned(&url, self.browse.revision);
+        let result = self.svn.cat(&target);
+        self.cached_view(format!("cat {target}"), result)
+    }
+
+    /// Enter in the browser: goes into the selected folder, or scrolls a file's content.
+    fn browse_enter(&mut self) {
+        let Some(entry) = self.browse.selected_entry().cloned() else {
+            return;
+        };
+        if !entry.folder {
+            self.main_focused = true;
+            return;
+        }
+        self.browse.path = self.browse.child(&entry.name);
+        self.browse.selected = 0;
+        self.read_browse();
+        self.show_selected();
+    }
+
+    /// Backspace or `h` in the browser: goes up one folder, selecting the one left.
+    fn browse_up(&mut self) {
+        if self.browse.path.is_empty() {
+            return;
+        }
+        let (parent, name) = crate::browse::parent(&self.browse.path);
+        self.browse.path = parent;
+        self.read_browse();
+        self.browse.selected = self
+            .browse
+            .shown()
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap_or_default();
+        self.show_selected();
+    }
+
+    /// `v` in the browser: shows the tree at the revision selected in the Log, or at
+    /// HEAD again when it shows that revision already.
+    fn browse_at_log_revision(&mut self) {
+        let selected = self.selected_log_entry().map(|e| e.revision);
+        self.browse.revision = if self.browse.revision == selected {
+            None
+        } else {
+            selected
+        };
+        self.read_browse();
+        self.show_selected();
+    }
+
+    /// The keys of the browser tab. Returns whether the key was one of them; the keys of
+    /// the branch tabs do nothing here.
+    fn handle_browse_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Enter => self.browse_enter(),
+            KeyCode::Backspace | KeyCode::Char('h') => self.browse_up(),
+            KeyCode::Char('v') => self.browse_at_log_revision(),
+            KeyCode::Char('o') => self.ask_checkout(),
+            KeyCode::Char('I') => self.ask_import(),
+            KeyCode::Char('p') => self.ask_properties(),
+            KeyCode::Char(' ' | 'M' | 'n' | 'd') if !control(key) => {}
+            _ => return false,
+        }
+        true
     }
 
     /// Shows the selected branch's or tag's log in the Log panel.
@@ -1162,6 +1733,7 @@ impl App {
                 .cloned()
                 .into_iter()
                 .collect(),
+            Panel::Branches if self.browsing => self.browse_view(),
             Panel::Branches => self.selected_branch_url().into_iter().collect(),
             Panel::Info => Vec::new(),
         };
@@ -1385,6 +1957,8 @@ impl App {
                 .svn
                 .tree_conflict(&file.path)
                 .map_err(|e| e.to_string()),
+            // Where the external comes from, as svn info tells it.
+            Item::External => self.svn.info_text(&file.path).map_err(|e| e.to_string()),
             _ => self.svn.diff(&file.path).map_err(|e| e.to_string()),
         };
         match text {
@@ -1409,6 +1983,9 @@ impl App {
                 None => Some((self.log_selected, self.visible_log().len())),
             },
             Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
+            Panel::Branches if self.browsing => {
+                Some((self.browse.selected, self.browse.shown().len()))
+            }
             Panel::Branches => Some((self.branch_selected, self.branch_names().len())),
             Panel::Info => None,
         }
@@ -1439,6 +2016,7 @@ impl App {
                 }
             }
             Panel::Commands => self.command_selected = index,
+            Panel::Branches if self.browsing => self.browse.selected = index,
             Panel::Branches => self.branch_selected = index,
             Panel::Info => {}
         }
@@ -1565,6 +2143,25 @@ impl App {
                 selected,
                 path,
             } => self.handle_switch_key(entries, selected, path, key),
+            Popup::Checkout {
+                url,
+                target,
+                field,
+                export,
+            } => self.handle_checkout_key(url, target, field, export, key),
+            Popup::Import {
+                into,
+                path,
+                message,
+                on_message,
+            } => self.handle_import_key(into, path, message, on_message, key),
+            Popup::Properties {
+                target,
+                local,
+                props,
+                selected,
+                new_name,
+            } => self.handle_properties_key(target, local, props, selected, new_name, key),
             Popup::Ignore {
                 folder,
                 mut pattern,
@@ -2046,6 +2643,9 @@ impl App {
         if self.main_focused && self.handle_main_key(key) {
             return;
         }
+        if self.focus == Panel::Branches && self.browsing && self.handle_browse_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('c') if control(key) => self.quit = true,
@@ -2056,7 +2656,8 @@ impl App {
             KeyCode::Char('3') => self.focus(Panel::Branches),
             KeyCode::Char('4') => self.focus(Panel::Log),
             KeyCode::Char('5') if self.show_commands => self.focus(Panel::Commands),
-            KeyCode::Char('[') | KeyCode::Char(']') => self.switch_branch_tab(),
+            KeyCode::Char(']') => self.cycle_branch_tab(true),
+            KeyCode::Char('[') => self.cycle_branch_tab(false),
             KeyCode::Char('@') => self.toggle_commands(),
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('d') if control(key) => self.move_by(self.half_list(), true),
@@ -2078,6 +2679,7 @@ impl App {
             KeyCode::Char('A') => self.toggle_all_files(),
             KeyCode::Char('m') => self.ask_rename(),
             KeyCode::Char('i') => self.ask_ignore(),
+            KeyCode::Char('p') => self.ask_properties(),
             KeyCode::Char('L') => self.open_history(),
             KeyCode::Char('b') => self.blame(),
             KeyCode::Char('W') => self.mark_base(),
@@ -2321,7 +2923,22 @@ impl App {
             Some(Popup::Relocate { .. }) => return "Enter: relocate  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
             Some(Popup::Switch { .. }) => {
-                return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
+                return "Up/Down: select  type a path  Enter: switch  Tab: check out a URL  Esc: cancel";
+            }
+            Some(Popup::Properties {
+                local: true,
+                new_name: Some(_),
+                ..
+            }) => return "type the property name  Enter: edit its value  Esc: back",
+            Some(Popup::Properties { local: true, .. }) => {
+                return "j/k: select  e/Enter: edit in $EDITOR  a: add  d: delete  Esc: close";
+            }
+            Some(Popup::Properties { .. }) => return "j/k: select  Esc: close (read-only)",
+            Some(Popup::Import { .. }) => {
+                return "Tab: folder or log message  Enter: import  Esc: cancel";
+            }
+            Some(Popup::Checkout { .. }) => {
+                return "Tab: next line  Space: checkout or export  Enter: run  Esc: cancel";
             }
             Some(Popup::Resolve { .. }) => {
                 return "m: mine  t: theirs  r: resolved  e: edit  l: merge tool  Esc: cancel";
@@ -2339,7 +2956,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
@@ -2353,8 +2970,11 @@ impl App {
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
             }
+            Panel::Branches if self.browsing => {
+                "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out  I: import  p: properties"
+            }
             Panel::Branches => {
-                "[/]: branches/tags  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
+                "[/]: tabs  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
             }
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
@@ -2394,6 +3014,56 @@ pub(crate) mod tests {
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Panel::Branches);
+    }
+
+    #[test]
+    fn the_branches_panel_cycles_through_three_tabs() {
+        let mut app = app();
+        app.focus = Panel::Branches;
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!((app.browsing, app.branch_tab), (false, BranchTab::Tags));
+        app.handle_key(key(KeyCode::Char(']')));
+        assert!(app.browsing);
+        assert!(app.key_help().contains("Backspace/h: up"));
+        // The keys of the branch tabs do nothing in the browser.
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.popup, None);
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!((app.browsing, app.branch_tab), (false, BranchTab::Branches));
+        app.handle_key(key(KeyCode::Char('[')));
+        assert!(app.browsing);
+        app.handle_key(key(KeyCode::Char('[')));
+        assert_eq!((app.browsing, app.branch_tab), (false, BranchTab::Tags));
+    }
+
+    #[test]
+    fn ctrl_d_pages_down_in_the_browser() {
+        let mut app = app();
+        app.focus = Panel::Branches;
+        app.browsing = true;
+        app.browse.entries = Ok(crate::browse::entries("a/\nb/\nc/\nd/\ne/\n"));
+        app.areas.branches = Rect::new(0, 0, 30, 8);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.browse.selected, 3);
+    }
+
+    #[test]
+    fn an_import_makes_a_folder_named_like_the_local_one() {
+        assert_eq!(import_name("/home/me/project/"), "project");
+        assert_eq!(import_name(" project "), "project");
+        assert_eq!(import_name("/"), "");
+        assert_eq!(
+            import_url("file:///r/trunk/", "/home/me/project"),
+            "file:///r/trunk/project"
+        );
+    }
+
+    #[test]
+    fn the_editors_final_newline_is_dropped_only_when_the_value_had_none() {
+        assert_eq!(edited_value("native", "native\n"), "native");
+        assert_eq!(edited_value("", "me\n"), "me");
+        assert_eq!(edited_value("*.o\n", "*.o\nbuild\n"), "*.o\nbuild\n");
+        assert_eq!(edited_value("a", "a\n\n"), "a\n");
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub use xml::{
-    ChangedPath, FileStatus, Info, Item, LogEntry, parse_info, parse_log, parse_status,
-    parse_status_all,
+    ChangedPath, FileStatus, Info, Item, LogEntry, Property, parse_info, parse_log,
+    parse_properties, parse_status, parse_status_all,
 };
 
 /// What went wrong when running `svn`.
@@ -219,6 +219,11 @@ impl Svn {
         })
     }
 
+    /// What `svn info` says about `path`, as text.
+    pub fn info_text(&self, path: &str) -> Result<String> {
+        self.run(&["info", "--", path])
+    }
+
     /// The revisions of the working copy's items; more than one is a mixed-revision
     /// working copy.
     pub fn revisions(&self) -> Result<Vec<u64>> {
@@ -277,6 +282,48 @@ impl Svn {
     /// The folders directly under `url`, such as the branches of a project.
     pub fn list_folders(&self, url: &str) -> Result<Vec<String>> {
         Ok(crate::branches::folders(&self.run(&["list", "--", url])?))
+    }
+
+    /// Checks `url` out into the new working copy `target`.
+    pub fn checkout(&self, url: &str, target: &str) -> Result<String> {
+        self.run(&["checkout", "--", url, target])
+    }
+
+    /// Writes the files of `url` to `target`, without making it a working copy.
+    pub fn export(&self, url: &str, target: &str) -> Result<String> {
+        self.run(&["export", "--", url, target])
+    }
+
+    /// Puts the unversioned folder `path` on the server as `url`, as one commit.
+    pub fn import(&self, path: &str, url: &str, message: &str) -> Result<String> {
+        self.run(&["import", "-m", message, "--", path, url])
+    }
+
+    /// The properties of `target`, a working-copy path or a URL.
+    pub fn properties(&self, target: &str) -> Result<Vec<Property>> {
+        xml::parse_properties(&self.run(&["proplist", "-v", "--xml", "--", target])?)
+    }
+
+    /// Sets property `name` of the working-copy `path` to `value`; it goes in with the
+    /// next commit.
+    pub fn set_property(&self, name: &str, value: &str, path: &str) -> Result<String> {
+        self.run(&["propset", "--", name, value, path])
+    }
+
+    /// Removes property `name` from the working-copy `path`; it goes in with the next
+    /// commit.
+    pub fn delete_property(&self, name: &str, path: &str) -> Result<String> {
+        self.run(&["propdel", "--", name, path])
+    }
+
+    /// The files and folders directly under `url`, folders ending with `/`.
+    pub fn list(&self, url: &str) -> Result<String> {
+        self.run(&["list", "--", url])
+    }
+
+    /// The content of the file `url`, a URL with or without a peg revision.
+    pub fn cat(&self, url: &str) -> Result<String> {
+        self.run(&["cat", "--", url])
     }
 
     /// The svn client's version, such as `1.14.5`.

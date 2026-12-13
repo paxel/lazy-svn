@@ -736,3 +736,246 @@ fn a_tree_conflict_shows_its_description() {
         Some(lazy_svn::app::External::Interactive { .. })
     ));
 }
+
+#[test]
+fn o_in_the_browser_checks_out_a_folder_and_switches_to_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let state = tempfile::tempdir().unwrap();
+    let mut app = App::new(Svn::new(&f.wc));
+    app.state_dir = Some(state.path().to_path_buf());
+    app.reload();
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('['));
+    press(&mut app, KeyCode::Char('o'));
+    match &app.popup {
+        Some(lazy_svn::app::Popup::Checkout { url, target, .. }) => {
+            assert_eq!(url, &f.url);
+            assert!(target.ends_with("trunk"));
+        }
+        other => panic!("no checkout popup: {other:?}"),
+    }
+    // A relative target is taken from the folder the working copy is in.
+    for _ in 0.."trunk".len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    let base = f.wc.canonicalize().unwrap().parent().unwrap().to_path_buf();
+    let typed = app.popup.clone();
+    if let Some(lazy_svn::app::Popup::Checkout { target, .. }) = typed {
+        assert_eq!(std::path::Path::new(&target), base.as_path());
+    }
+    app.popup = Some(lazy_svn::app::Popup::Checkout {
+        url: f.url.clone(),
+        target: "second".into(),
+        field: lazy_svn::app::CheckoutField::Target,
+        export: false,
+    });
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(app.message, None);
+    assert_eq!(app.svn.dir(), base.join("second").as_path());
+    assert!(base.join("second/.svn").is_dir());
+    assert_eq!(app.focus, lazy_svn::app::Panel::Files);
+    let recent = lazy_svn::recent::Recent::new(state.path()).read();
+    assert_eq!(recent.first(), Some(&base.join("second")));
+}
+
+#[test]
+fn the_checkout_popup_exports_and_the_switch_popup_opens_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Tab);
+    assert!(matches!(
+        app.popup,
+        Some(lazy_svn::app::Popup::Checkout {
+            field: lazy_svn::app::CheckoutField::Url,
+            ..
+        })
+    ));
+    type_text(&mut app, &f.url);
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "exported");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+
+    let base = f.wc.canonicalize().unwrap().parent().unwrap().to_path_buf();
+    let exported = base.join("exported");
+    assert_eq!(
+        app.message,
+        Some(format!("Exported to {}.", exported.display()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(exported.join("a.txt")).unwrap(),
+        "a\n"
+    );
+    assert!(!exported.join(".svn").exists());
+    assert_eq!(app.svn.dir(), f.wc.as_path());
+}
+
+#[test]
+fn shift_i_in_the_browser_imports_a_local_folder() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let local = tempfile::tempdir().unwrap();
+    let project = local.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("README"), "hello\n").unwrap();
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('['));
+    press(&mut app, KeyCode::Char('I'));
+    match &app.popup {
+        Some(lazy_svn::app::Popup::Import { into, .. }) => assert_eq!(into, &f.url),
+        other => panic!("no import popup: {other:?}"),
+    }
+    app.popup = Some(lazy_svn::app::Popup::Import {
+        into: f.url.clone(),
+        path: project.display().to_string(),
+        message: String::new(),
+        on_message: false,
+    });
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, Some("Type a log message first.".into()));
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "Import project");
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(app.message, None);
+    assert_eq!(app.popup, None);
+    let listing = Svn::new(&f.wc).list(&format!("{}/project", f.url)).unwrap();
+    assert_eq!(listing, "README\n");
+    // The browser shows the new folder.
+    press(&mut app, KeyCode::Enter);
+    let names: Vec<&str> = app.browse.shown().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["project"]);
+}
+
+/// Answers the editor the properties popup opened with `value`, as if typed there.
+fn edit_value(app: &mut App, value: &str) {
+    match app.external.take() {
+        Some(lazy_svn::app::External::Edit { path }) => std::fs::write(&path, value).unwrap(),
+        other => panic!("no editor: {other:?}"),
+    }
+    app.after_external();
+}
+
+fn property_names(app: &App) -> Vec<String> {
+    match &app.popup {
+        Some(lazy_svn::app::Popup::Properties { props, .. }) => {
+            props.iter().map(|p| p.name.clone()).collect()
+        }
+        other => panic!("no properties popup: {other:?}"),
+    }
+}
+
+#[test]
+fn p_adds_edits_and_deletes_properties_of_a_file() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char('p'));
+    assert!(property_names(&app).is_empty());
+    press(&mut app, KeyCode::Char('a'));
+    type_text(&mut app, "owner");
+    press(&mut app, KeyCode::Enter);
+    edit_value(&mut app, "me\n");
+    assert_eq!(app.message, None);
+    assert_eq!(property_names(&app), ["owner"]);
+    let svn = Svn::new(&f.wc);
+    let value = |svn: &Svn| svn.properties("a.txt").unwrap();
+    assert_eq!(value(&svn)[0].value, "me");
+    // The change waits for the next commit.
+    let a = app.files.iter().find(|f| f.path == "a.txt").unwrap();
+    assert_eq!(a.item, lazy_svn::svn::Item::Modified);
+
+    press(&mut app, KeyCode::Char('e'));
+    edit_value(&mut app, "you\n");
+    assert_eq!(value(&svn)[0].value, "you");
+
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.message, None);
+    assert!(property_names(&app).is_empty());
+    assert!(value(&svn).is_empty());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.popup, None);
+}
+
+#[test]
+fn the_browser_shows_properties_read_only() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.svn(&["propset", "-q", "svn:ignore", "*.o", "."]);
+    f.svn(&["commit", "-q", "-m", "Ignore objects"]);
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('['));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(property_names(&app), ["svn:ignore"]);
+    press(&mut app, KeyCode::Char('e'));
+    assert_eq!(
+        app.message,
+        Some("Properties on the server are read-only here.".into())
+    );
+    assert_eq!(app.external, None);
+    assert_eq!(property_names(&app), ["svn:ignore"]);
+}
+
+#[test]
+fn a_checkout_finished_after_a_login_is_switched_to() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("late");
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    // As if svn had asked for the login on the terminal and checked out there.
+    app.checkout_target = Some(target.clone());
+    common::run(
+        elsewhere.path(),
+        "svn",
+        &["checkout", "-q", &f.url, target.to_str().unwrap()],
+    );
+    app.after_external();
+    assert_eq!(app.svn.dir(), target.as_path());
+    assert_eq!(app.checkout_target, None);
+}
