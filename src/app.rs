@@ -12,7 +12,7 @@ use ratatui::layout::{Position, Rect};
 use crate::branches::BranchTab;
 use crate::cache::LogStore;
 use crate::recent::{self, Recent};
-use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Property, Svn, SvnError};
+use crate::svn::{ChangedPath, Depth, FileStatus, Info, Item, LogEntry, Property, Svn, SvnError};
 use crate::ui::Areas;
 
 /// How many log entries one `svn log` call reads.
@@ -119,6 +119,8 @@ pub enum Pending {
     Update,
     /// `svn switch url`: the working copy moves to another branch or tag.
     Switch { url: String },
+    /// `svn update --set-depth`: a folder holds less than before.
+    SetDepth { path: String, depth: Depth },
     /// `svn patch file`: applies a patch file to the working copy.
     Patch { file: String },
     /// Deletes a stash's patch file.
@@ -155,6 +157,7 @@ pub enum CheckoutField {
     Target,
     /// Checkout or export.
     Kind,
+    Depth,
 }
 
 /// A window over the panels that takes the keys while it is open.
@@ -211,6 +214,14 @@ pub enum Popup {
         field: CheckoutField,
         /// Only write the files: `svn export`.
         export: bool,
+        depth: Depth,
+    },
+    /// The new depth of a folder of the working copy.
+    Depth {
+        path: String,
+        /// The depth it has now.
+        current: Depth,
+        depth: Depth,
     },
     /// A local folder to import into the server folder `into`, as a new folder named
     /// like the local one.
@@ -243,6 +254,8 @@ pub enum Popup {
         write: bool,
         path: String,
     },
+    /// Every action and the key it is bound to.
+    Help,
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
         entries: Vec<std::path::PathBuf>,
@@ -449,6 +462,14 @@ pub struct App {
     pub cache_dir: Option<std::path::PathBuf>,
     /// Where the recent working copies are kept; `None` keeps nothing.
     pub state_dir: Option<std::path::PathBuf>,
+    /// Where `config.toml` is read from; `None` reads no settings.
+    pub config_dir: Option<std::path::PathBuf>,
+    /// What was wrong in `config.toml`, for the command log.
+    pub config_warnings: Vec<String>,
+    /// The key of each action: the defaults, or what `config.toml` binds.
+    pub keymap: crate::keys::Keymap,
+    /// The colour of each role: the defaults, or what `config.toml` sets.
+    pub theme: crate::theme::Theme,
     /// The stored log of the working copy's repository and path.
     log_store: Option<LogStore>,
     /// The last page was shorter than a full one: there is no older history.
@@ -512,6 +533,10 @@ impl App {
             saved_history: None,
             cache_dir: None,
             state_dir: None,
+            config_dir: None,
+            config_warnings: Vec::new(),
+            keymap: crate::keys::Keymap::default(),
+            theme: crate::theme::Theme::default(),
             log_store: None,
             log_done: false,
             main: Vec::new(),
@@ -528,6 +553,21 @@ impl App {
     }
 
     /// Writes the startup lines into the command log: versions, folders, where the keys are.
+    /// Reads `config.toml` from the config folder and takes its settings.
+    pub fn load_config(&mut self) {
+        let Some(dir) = &self.config_dir else {
+            return;
+        };
+        let (config, mut warnings) = crate::config::load(dir);
+        let (keymap, key_warnings) = crate::keys::Keymap::from_table(&config.keys);
+        self.keymap = keymap;
+        warnings.extend(key_warnings);
+        let (theme, theme_warnings) = crate::theme::Theme::from_table(&config.theme);
+        self.theme = theme;
+        warnings.extend(theme_warnings);
+        self.config_warnings = warnings;
+    }
+
     pub fn welcome(&mut self) {
         let journal = self.svn.journal().clone();
         let version = self.svn.version();
@@ -545,6 +585,13 @@ impl App {
             Some(dir) => format!("State folder: {}", dir.display()),
             None => "State folder: none, recent working copies are not kept".to_string(),
         });
+        journal.push(match &self.config_dir {
+            Some(dir) => format!("Settings: {}", dir.join("config.toml").display()),
+            None => "Settings: none, no config folder".to_string(),
+        });
+        for warning in &self.config_warnings {
+            journal.push(format!("  ! {warning}"));
+        }
         journal.push("The status line shows the keys of the focused panel; @ hides this log.");
         self.follow_journal();
     }
@@ -609,6 +656,20 @@ impl App {
             selected: 0,
             path: String::new(),
         });
+    }
+
+    /// Starts outside a working copy, which `svn info` refused with `error`: the switch
+    /// popup offers the recent working copies, a path and a checkout.
+    pub fn start_outside(&mut self, error: &str) {
+        self.svn
+            .journal()
+            .push(format!("  ! {}", error.lines().next().unwrap_or_default()));
+        self.follow_journal();
+        self.open_switch();
+        self.message = Some(format!(
+            "{} is no working copy: pick one, type a path, or Tab to check one out.",
+            self.svn.dir().display()
+        ));
     }
 
     /// Switches lazysvn to the working copy at `path`, which stays as it is when `path`
@@ -683,6 +744,10 @@ impl App {
     fn checkout_base(&self) -> std::path::PathBuf {
         let dir = self.svn.dir();
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        // Started outside a working copy: the folder lazysvn was started in.
+        if self.info.is_none() {
+            return dir;
+        }
         dir.parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or(dir)
@@ -706,6 +771,7 @@ impl App {
             target,
             field,
             export: false,
+            depth: Depth::Infinity,
         });
     }
 
@@ -724,13 +790,13 @@ impl App {
 
     /// Checks `url` out into `target` and switches lazysvn to it, or only exports it.
     /// A relative `target` is taken from the folder the working copy is in.
-    fn checkout(&mut self, url: &str, target: &str, export: bool) {
+    fn checkout(&mut self, url: &str, target: &str, export: bool, depth: Depth) {
         let path = self.checkout_base().join(target);
         let target = path.display().to_string();
         let result = if export {
-            self.svn.export(url, &target)
+            self.svn.export(url, &target, depth)
         } else {
-            self.svn.checkout(url, &target)
+            self.svn.checkout(url, &target, depth)
         };
         match result {
             Ok(_) if export => self.message = Some(format!("Exported to {target}.")),
@@ -750,20 +816,29 @@ impl App {
         mut target: String,
         mut field: CheckoutField,
         mut export: bool,
+        mut depth: Depth,
         key: KeyEvent,
     ) {
         match (key.code, field) {
             (KeyCode::Esc, _) => return,
             (KeyCode::Tab, CheckoutField::Url) => field = CheckoutField::Target,
             (KeyCode::Tab, CheckoutField::Target) => field = CheckoutField::Kind,
-            (KeyCode::Tab, CheckoutField::Kind) => field = CheckoutField::Url,
+            (KeyCode::Tab, CheckoutField::Kind) => field = CheckoutField::Depth,
+            (KeyCode::Tab, CheckoutField::Depth) => field = CheckoutField::Url,
             (KeyCode::Enter, _) if url.trim().is_empty() => {
                 self.message = Some("Type the URL to check out first.".into());
             }
             (KeyCode::Enter, _) if target.trim().is_empty() => {
                 self.message = Some("Type the target folder first.".into());
             }
-            (KeyCode::Enter, _) => return self.checkout(url.trim(), target.trim(), export),
+            (KeyCode::Enter, _) => {
+                return self.checkout(url.trim(), target.trim(), export, depth);
+            }
+            (KeyCode::Char('h') | KeyCode::Left, CheckoutField::Depth) => depth = depth.previous(),
+            (KeyCode::Char(' ' | 'l') | KeyCode::Right, CheckoutField::Depth) => {
+                depth = depth.next()
+            }
+            (_, CheckoutField::Depth) => {}
             (_, CheckoutField::Kind) => {
                 if matches!(
                     key.code,
@@ -784,6 +859,7 @@ impl App {
             target,
             field,
             export,
+            depth,
         });
     }
 
@@ -1836,6 +1912,31 @@ impl App {
         }
     }
 
+    /// Opens the popup for the depth of the selected folder, in the all-files list.
+    fn ask_depth(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let Some(file) = self.selected_file() else {
+            return;
+        };
+        let path = file.path.clone();
+        if !self.all_files || !self.svn.dir().join(&path).is_dir() {
+            self.message = Some("Select a folder in the all-files list (A) first.".to_string());
+            return;
+        }
+        match self.svn.depth(&path) {
+            Ok(current) => {
+                self.popup = Some(Popup::Depth {
+                    path,
+                    current,
+                    depth: current,
+                })
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
     /// Opens the popup for the changelist of the marked files, or the selected one.
     fn ask_changelist(&mut self) {
         if self.focus != Panel::Files || self.targets().is_empty() {
@@ -2260,6 +2361,8 @@ impl App {
 
     fn handle_popup_key(&mut self, popup: Popup, key: KeyEvent) {
         match popup {
+            // Any key closes the help.
+            Popup::Help => {}
             Popup::Commit {
                 mut message,
                 changelist,
@@ -2370,7 +2473,47 @@ impl App {
                 target,
                 field,
                 export,
-            } => self.handle_checkout_key(url, target, field, export, key),
+                depth,
+            } => self.handle_checkout_key(url, target, field, export, depth, key),
+            Popup::Depth {
+                path,
+                current,
+                mut depth,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter if depth == current => {}
+                KeyCode::Enter if depth < current => {
+                    self.popup = Some(Popup::Confirm {
+                        question: format!(
+                            "Lower {path} from {} to {}? What it no longer holds leaves the \
+                             working copy; changed files stay as unversioned.",
+                            current.name(),
+                            depth.name()
+                        ),
+                        action: Pending::SetDepth { path, depth },
+                    });
+                }
+                KeyCode::Enter => {
+                    let result = self.svn.set_depth(&path, depth);
+                    self.after_change(result);
+                }
+                code => {
+                    match code {
+                        KeyCode::Char('k' | 'h') | KeyCode::Up | KeyCode::Left => {
+                            depth = depth.previous()
+                        }
+                        KeyCode::Char('j' | 'l' | ' ') | KeyCode::Down | KeyCode::Right => {
+                            depth = depth.next()
+                        }
+                        _ => {}
+                    }
+                    self.popup = Some(Popup::Depth {
+                        path,
+                        current,
+                        depth,
+                    });
+                }
+            },
             Popup::Import {
                 into,
                 path,
@@ -2961,6 +3104,7 @@ impl App {
             Pending::Switch { url } => self.svn.switch(url),
             Pending::Update => self.svn.update(),
             Pending::MergeBranch { source } => self.svn.merge(source),
+            Pending::SetDepth { path, depth } => self.svn.set_depth(path, *depth),
             Pending::Patch { file } => self.svn.patch(file, self.patch_strip(), false),
             Pending::DropStash { file } => {
                 if let Err(e) = std::fs::remove_file(file) {
@@ -3138,6 +3282,14 @@ impl App {
             self.handle_filter_key(key);
             return;
         }
+        // Outside popups and filters every key goes through the keymap.
+        let Some(key) = self.keymap.translate(key) else {
+            return;
+        };
+        if key.code == KeyCode::Char('?') {
+            self.popup = Some(Popup::Help);
+            return;
+        }
         if self.main_focused && self.handle_main_key(key) {
             return;
         }
@@ -3210,6 +3362,7 @@ impl App {
             }
             KeyCode::Char('v') => self.ask_changelist(),
             KeyCode::Char('K') => self.toggle_lock(),
+            KeyCode::Char('D') => self.ask_depth(),
             KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
             KeyCode::Enter if self.focus == Panel::Branches => self.open_branch_log(),
             KeyCode::Enter if self.focus == Panel::Log && self.log_paths.is_none() => {
@@ -3416,7 +3569,16 @@ impl App {
         }
     }
 
-    /// The keys of the focused panel, for the status line.
+    /// The keys of the focused panel with the keys in effect, for the status line.
+    pub fn key_hints(&self) -> String {
+        // Popups and filters take their keys as they are.
+        if self.popup.is_some() || self.filtering {
+            return self.key_help().to_string();
+        }
+        self.keymap.hints(self.key_help())
+    }
+
+    /// The keys of the focused panel, for the status line, with the default keys.
     pub fn key_help(&self) -> &'static str {
         match self.popup {
             Some(Popup::Changelist { .. }) => {
@@ -3434,6 +3596,7 @@ impl App {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::Help) => return "any key: close",
             Some(Popup::Lock { .. }) => return "type a comment  Enter: lock  Esc: cancel",
             Some(Popup::Stash { .. }) => return "type a name  Enter: stash and revert  Esc: cancel",
             Some(Popup::Patch { write: true, .. }) => return "Enter: write the patch  Esc: cancel",
@@ -3456,8 +3619,11 @@ impl App {
             Some(Popup::Import { .. }) => {
                 return "Tab: folder or log message  Enter: import  Esc: cancel";
             }
+            Some(Popup::Depth { .. }) => {
+                return "j/k: choose the depth  Enter: set it  Esc: cancel";
+            }
             Some(Popup::Checkout { .. }) => {
-                return "Tab: next line  Space: checkout or export  Enter: run  Esc: cancel";
+                return "Tab: next line  Space: checkout or export, or the depth  Enter: run  Esc: cancel";
             }
             Some(Popup::Resolve { .. }) => {
                 return "m: mine  t: theirs  r: resolved  e: edit  l: merge tool  Esc: cancel";
@@ -3475,7 +3641,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  v: changelist  K: lock/unlock  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  v: changelist  K: lock/unlock  D: depth  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
@@ -3487,7 +3653,7 @@ impl App {
                 "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
             }
             Panel::Info => {
-                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-6: panel  r: reload"
+                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-6: panel  r: reload  ?: all keys"
             }
             Panel::Branches if self.browsing => {
                 "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out  I: import  p: properties"
@@ -4424,8 +4590,21 @@ pub(crate) mod tests {
     fn welcome_names_the_version_and_the_cache_folder() {
         let mut app = app();
         app.cache_dir = Some("/tmp/c/lazysvn".into());
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join("config.toml"), "[nope]\n").unwrap();
+        app.config_dir = Some(config.path().to_path_buf());
+        app.load_config();
         app.welcome();
         let lines = app.command_lines();
+        assert!(lines.contains(&format!(
+            "Settings: {}",
+            config.path().join("config.toml").display()
+        )));
+        assert!(
+            lines.contains(
+                &"  ! config.toml: unknown setting nope (known: keys, theme)".to_string()
+            )
+        );
         assert!(lines.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
         assert!(lines.contains(&"Cache folder: /tmp/c/lazysvn".to_string()));
         assert_eq!(app.command_selected, lines.len() - 1);
@@ -4733,6 +4912,48 @@ pub(crate) mod tests {
                 .iter()
                 .any(|l| l.ends_with("unlock -- a"))
         );
+    }
+
+    #[test]
+    fn keys_from_config_toml_take_over_and_question_mark_lists_them() {
+        let mut app = app();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("config.toml"),
+            "[keys]\ncommit = \"ctrl-k\"\nquit = \"x\"\n",
+        )
+        .unwrap();
+        app.config_dir = Some(config.path().to_path_buf());
+        app.load_config();
+        assert_eq!(
+            app.config_warnings,
+            ["keys.quit: x is also the key of revert; the default stays"]
+        );
+        std::fs::write(
+            config.path().join("config.toml"),
+            "[keys]\ncommit = \"ctrl-k\"\n[theme]\nerror = \"#00ff00\"\nhints = \"nope\"\n",
+        )
+        .unwrap();
+        app.load_config();
+        assert_eq!(app.theme.error, ratatui::style::Color::Rgb(0, 255, 0));
+        assert_eq!(app.config_warnings, ["theme.hints: \"nope\" is no colour"]);
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.popup, None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(matches!(app.popup, Some(Popup::Commit { .. })));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.key_hints().contains("Ctrl-k: commit"));
+        app.popup = Some(Popup::Commit {
+            message: String::new(),
+            changelist: None,
+        });
+        assert!(app.key_hints().starts_with("Enter: commit"));
+        app.popup = None;
+        app.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(app.popup, Some(Popup::Help));
+        app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.popup, None);
+        assert!(!app.quit);
     }
 
     #[test]

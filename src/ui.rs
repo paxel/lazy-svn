@@ -11,6 +11,7 @@ use crate::app::{
 };
 use crate::branches::BranchTab;
 use crate::svn::Item;
+use crate::theme::Theme;
 
 /// Where each part of the screen is drawn.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +95,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
         .areas(area);
     frame.render_widget(Clear, area);
     match popup {
+        Popup::Help => draw_help(frame, app),
         Popup::Resolve { path } => {
             let lines = vec![
                 Line::from(format!("Conflict in {path}")),
@@ -108,7 +110,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Resolve ")
-                .border_style(Style::new().fg(Color::Yellow));
+                .border_style(Style::new().fg(app.theme.confirm_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Switch {
@@ -120,8 +122,8 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             let mut lines = vec![
                 Line::from(format!("Path: {path}▏")),
                 Line::styled(
-                    "Tab: check out a URL into a new working copy",
-                    Style::new().fg(Color::Gray),
+                    "Tab: check out a URL into a new working copy (folder, depth)",
+                    Style::new().fg(app.theme.dim),
                 ),
                 Line::raw(""),
             ];
@@ -130,7 +132,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             if entries.is_empty() {
                 lines.push(Line::styled(
                     "No recent working copies.",
-                    Style::new().fg(Color::Gray),
+                    Style::new().fg(app.theme.dim),
                 ));
             }
             lines.extend(
@@ -142,7 +144,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                     .map(|(i, entry)| {
                         let text = format!("  {}", entry.display());
                         if i == *selected && !typing {
-                            Line::styled(text, selection_style())
+                            Line::styled(text, selection_style(app))
                         } else {
                             Line::raw(text)
                         }
@@ -150,7 +152,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             );
             let block = Block::bordered()
                 .title(" Switch working copy ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Checkout {
@@ -158,8 +160,19 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             target,
             field,
             export,
+            depth,
         } => {
             let cursor = |on: CheckoutField| if *field == on { "▏" } else { "" };
+            let depths: Vec<String> = crate::svn::Depth::ALL
+                .iter()
+                .map(|d| {
+                    if d == depth {
+                        format!("[{}]", d.name())
+                    } else {
+                        d.name().to_string()
+                    }
+                })
+                .collect();
             let kind = if *export {
                 "checkout  [export]: only the files"
             } else {
@@ -169,10 +182,37 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 Line::from(format!("URL:   {url}{}", cursor(CheckoutField::Url))),
                 Line::from(format!("Into:  {target}{}", cursor(CheckoutField::Target))),
                 Line::from(format!("As:    {kind}{}", cursor(CheckoutField::Kind))),
+                Line::from(format!(
+                    "Depth: {}{}",
+                    depths.join("  "),
+                    cursor(CheckoutField::Depth)
+                )),
             ];
             let block = Block::bordered()
                 .title(" Check out or export ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Depth {
+            path,
+            current,
+            depth,
+        } => {
+            let mut lines = vec![
+                Line::from(format!("{path} is checked out at {}.", current.name())),
+                Line::raw(""),
+            ];
+            lines.extend(crate::svn::Depth::ALL.iter().map(|d| {
+                let text = format!("  {}", d.name());
+                if d == depth {
+                    Line::styled(text, selection_style(app))
+                } else {
+                    Line::raw(text)
+                }
+            }));
+            let block = Block::bordered()
+                .title(" Depth ")
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Import {
@@ -190,7 +230,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Import a local folder ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Properties {
@@ -202,7 +242,10 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
         } => {
             let mut lines: Vec<Line> = Vec::new();
             if props.is_empty() {
-                lines.push(Line::styled("No properties.", Style::new().fg(Color::Gray)));
+                lines.push(Line::styled(
+                    "No properties.",
+                    Style::new().fg(app.theme.dim),
+                ));
             }
             // A few rows of names; the rest of the popup shows the selected value in full.
             let rows = inner_rows(area).saturating_sub(2).min(4);
@@ -218,7 +261,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                         let more = if values.next().is_some() { " …" } else { "" };
                         let text = format!("{} = {first}{more}", p.name);
                         if i == *selected && new_name.is_none() {
-                            Line::styled(text, selection_style())
+                            Line::styled(text, selection_style(app))
                         } else {
                             Line::raw(text)
                         }
@@ -231,7 +274,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 lines.push(Line::raw(""));
                 lines.push(Line::styled(
                     format!("{}:", property.name),
-                    Style::new().fg(Color::Gray),
+                    Style::new().fg(app.theme.dim),
                 ));
                 lines.extend(property.value.lines().map(|l| Line::raw(l.to_string())));
             }
@@ -242,7 +285,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             };
             let block = Block::bordered()
                 .title(title)
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Ignore { folder, pattern } => {
@@ -253,7 +296,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Ignore ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Lock { paths, comment } => {
@@ -268,7 +311,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Lock ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Stash { name } => {
@@ -281,7 +324,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Stash ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
@@ -305,7 +348,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(title)
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Rename { from, to } => {
@@ -316,7 +359,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Rename or move ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Reword { revision, message } => {
@@ -324,7 +367,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             text.push('▏');
             let block = Block::bordered()
                 .title(format!(" Log message of r{revision} "))
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(
                 Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
                 area,
@@ -363,7 +406,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             };
             let block = Block::bordered()
                 .title(title)
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::DeleteBranch { name, message, .. } => {
@@ -374,7 +417,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Delete branch ")
-                .border_style(Style::new().fg(Color::Red));
+                .border_style(Style::new().fg(app.theme.danger_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Relocate { from, to } => {
@@ -385,7 +428,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Relocate: the repository root moved ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Confirm { question, .. } => {
@@ -396,7 +439,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             ];
             let block = Block::bordered()
                 .title(" Confirm ")
-                .border_style(Style::new().fg(Color::Yellow));
+                .border_style(Style::new().fg(app.theme.confirm_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::ConfirmRevert { paths } => {
@@ -409,7 +452,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             lines.push(Line::from("y: revert   any other key: cancel"));
             let block = Block::bordered()
                 .title(" Revert ")
-                .border_style(Style::new().fg(Color::Red));
+                .border_style(Style::new().fg(app.theme.danger_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Changelist {
@@ -426,7 +469,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             if names.is_empty() {
                 lines.push(Line::styled(
                     "No changelists yet: type a name.",
-                    Style::new().fg(Color::Gray),
+                    Style::new().fg(app.theme.dim),
                 ));
             }
             lines.extend(
@@ -438,7 +481,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                     .map(|(i, n)| {
                         let text = format!("  {n}");
                         if i == *selected && !typing {
-                            Line::styled(text, selection_style())
+                            Line::styled(text, selection_style(app))
                         } else {
                             Line::raw(text)
                         }
@@ -446,7 +489,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             );
             let block = Block::bordered()
                 .title(" Changelist ")
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::Commit {
@@ -464,7 +507,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             text.push('▏');
             let block = Block::bordered()
                 .title(scope)
-                .border_style(Style::new().fg(Color::Green));
+                .border_style(Style::new().fg(app.theme.popup_border));
             frame.render_widget(
                 Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
                 area,
@@ -521,7 +564,7 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Block::bordered().title(title)
     };
     if app.focus == panel && !app.main_focused {
-        block.border_style(focused_style())
+        block.border_style(focused_style(app))
     } else {
         block
     }
@@ -534,7 +577,9 @@ fn branch_tabs(number: u8, app: &App) -> Line<'static> {
         if shown {
             Span::styled(
                 name,
-                Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+                Style::new()
+                    .fg(app.theme.active_border)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             Span::raw(name)
@@ -556,8 +601,10 @@ fn branch_tabs(number: u8, app: &App) -> Line<'static> {
     ])
 }
 
-fn focused_style() -> Style {
-    Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
+fn focused_style(app: &App) -> Style {
+    Style::new()
+        .fg(app.theme.active_border)
+        .add_modifier(Modifier::BOLD)
 }
 
 fn draw_info(frame: &mut Frame, app: &App, area: Rect) {
@@ -574,23 +621,23 @@ fn draw_info(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn selection_style() -> Style {
+fn selection_style(app: &App) -> Style {
     Style::new()
-        .bg(Color::DarkGray)
+        .bg(app.theme.selected_row)
         .add_modifier(Modifier::BOLD)
 }
 
-fn item_color(item: &Item) -> Color {
+fn item_color(theme: &Theme, item: &Item) -> Color {
     match item {
-        Item::Modified | Item::Replaced => Color::Yellow,
-        Item::Added => Color::Green,
+        Item::Modified | Item::Replaced => theme.status_modified,
+        Item::Added => theme.status_added,
         Item::Deleted
         | Item::Missing
         | Item::Conflicted
         | Item::TreeConflict
-        | Item::Obstructed => Color::Red,
-        Item::External => Color::Cyan,
-        Item::Unversioned | Item::Other(_) => Color::Gray,
+        | Item::Obstructed => theme.status_deleted,
+        Item::External => theme.status_external,
+        Item::Unversioned | Item::Other(_) => theme.status_unversioned,
         Item::Normal => Color::Reset,
     }
 }
@@ -609,14 +656,16 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
                 Err(name) => {
                     return ListItem::new(Line::styled(
                         format!("▸ {name}"),
-                        Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                        Style::new()
+                            .fg(app.theme.changelist)
+                            .add_modifier(Modifier::BOLD),
                     ));
                 }
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("{} ", file.item.letter()),
-                    Style::new().fg(item_color(&file.item)),
+                    Style::new().fg(item_color(&app.theme, &file.item)),
                 ),
                 Span::styled(
                     if app.marks.contains(&file.path) {
@@ -624,13 +673,13 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
                     } else {
                         "  "
                     },
-                    Style::new().fg(Color::Green),
+                    Style::new().fg(app.theme.mark),
                 ),
                 Span::raw(file.path.clone()),
                 if file.lock.is_some() {
-                    Span::styled(" [locked]", Style::new().fg(Color::Yellow))
+                    Span::styled(" [locked]", Style::new().fg(app.theme.locked))
                 } else if file.needs_lock {
-                    Span::styled(" [needs lock]", Style::new().fg(Color::Gray))
+                    Span::styled(" [needs lock]", Style::new().fg(app.theme.dim))
                 } else {
                     Span::raw("")
                 },
@@ -644,7 +693,7 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
         .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Files))
-        .highlight_style(selection_style());
+        .highlight_style(selection_style(app));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -653,7 +702,7 @@ fn draw_browse(frame: &mut Frame, app: &App, area: Rect) {
     let items: Vec<ListItem> = match &app.browse.entries {
         Err(e) => vec![ListItem::new(Line::styled(
             e.lines().next().unwrap_or_default().to_string(),
-            Style::new().fg(Color::Gray),
+            Style::new().fg(app.theme.dim),
         ))],
         Ok(entries) => entries
             .iter()
@@ -661,7 +710,7 @@ fn draw_browse(frame: &mut Frame, app: &App, area: Rect) {
                 if e.folder {
                     ListItem::new(Line::styled(
                         format!("{}/", e.name),
-                        Style::new().fg(Color::Blue),
+                        Style::new().fg(app.theme.folder),
                     ))
                 } else {
                     ListItem::new(e.name.clone())
@@ -676,16 +725,51 @@ fn draw_browse(frame: &mut Frame, app: &App, area: Rect) {
         .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Branches))
-        .highlight_style(selection_style());
+        .highlight_style(selection_style(app));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
 /// The branches or tags of the project, or why there are none.
+/// Every action and its key in effect, in columns over most of the screen.
+fn draw_help(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let [area] = Layout::horizontal([Constraint::Length(area.width.saturating_sub(4))])
+        .flex(ratatui::layout::Flex::Center)
+        .areas(area);
+    let [area] = Layout::vertical([Constraint::Length(area.height.saturating_sub(2))])
+        .flex(ratatui::layout::Flex::Center)
+        .areas(area);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" Keys (config.toml [keys]) ")
+        .border_style(Style::new().fg(app.theme.popup_border));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let bindings = app.keymap.bindings();
+    let rows = usize::from(inner.height.max(1));
+    let columns = bindings.len().div_ceil(rows).max(1);
+    let width = u32::try_from(columns).unwrap_or(1);
+    let constraints = vec![Constraint::Ratio(1, width); columns];
+    let areas = Layout::horizontal(constraints).split(inner);
+    for (chunk, column) in bindings.chunks(rows).zip(areas.iter()) {
+        let lines: Vec<Line> = chunk
+            .iter()
+            .map(|(name, key)| {
+                Line::from(vec![
+                    Span::styled(format!("{key:>9} "), Style::new().fg(app.theme.hints)),
+                    Span::raw(*name),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), *column);
+    }
+}
+
 fn draw_stash(frame: &mut Frame, app: &App, area: Rect) {
     let items: Vec<ListItem> = if app.stashes.is_empty() {
         vec![ListItem::new(Line::styled(
             "No stash. s in Files stashes the local changes.",
-            Style::new().fg(Color::Gray),
+            Style::new().fg(app.theme.dim),
         ))]
     } else {
         app.stashes
@@ -699,7 +783,7 @@ fn draw_stash(frame: &mut Frame, app: &App, area: Rect) {
         .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Stash))
-        .highlight_style(selection_style());
+        .highlight_style(selection_style(app));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -710,7 +794,7 @@ fn draw_branches(frame: &mut Frame, app: &App, area: Rect) {
     let note = |text: String| {
         vec![ListItem::new(Line::styled(
             text,
-            Style::new().fg(Color::Gray),
+            Style::new().fg(app.theme.dim),
         ))]
     };
     let names = app.branch_names();
@@ -727,20 +811,20 @@ fn draw_branches(frame: &mut Frame, app: &App, area: Rect) {
         .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Branches))
-        .highlight_style(selection_style());
+        .highlight_style(selection_style(app));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
 /// Colours one line of a unified diff.
-fn diff_line(line: &str) -> Line<'static> {
+fn diff_line(theme: &Theme, line: &str) -> Line<'static> {
     let color = if line.starts_with("+++") || line.starts_with("---") {
-        Some(Color::White)
+        Some(theme.diff_header)
     } else if line.starts_with('+') {
-        Some(Color::Green)
+        Some(theme.diff_added)
     } else if line.starts_with('-') {
-        Some(Color::Red)
+        Some(theme.diff_removed)
     } else if line.starts_with("@@") {
-        Some(Color::Cyan)
+        Some(theme.diff_hunk)
     } else {
         None
     };
@@ -757,9 +841,9 @@ fn draw_paths(frame: &mut Frame, app: &App, area: Rect, open: &RevisionPaths) {
         .iter()
         .map(|p| {
             let color = match p.action.as_str() {
-                "A" => Color::Green,
-                "D" => Color::Red,
-                _ => Color::Yellow,
+                "A" => app.theme.status_added,
+                "D" => app.theme.status_deleted,
+                _ => app.theme.status_modified,
             };
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{} ", p.action), Style::new().fg(color)),
@@ -773,7 +857,7 @@ fn draw_paths(frame: &mut Frame, app: &App, area: Rect, open: &RevisionPaths) {
         .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Log))
-        .highlight_style(selection_style());
+        .highlight_style(selection_style(app));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -796,10 +880,10 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
             let mark = match (merging, entry.revision) {
                 (false, _) => Span::raw(""),
                 (true, r) if app.log_marks.contains(&r) => {
-                    Span::styled("● ", Style::new().fg(Color::Green))
+                    Span::styled("● ", Style::new().fg(app.theme.mark))
                 }
                 (true, r) if app.eligible.contains(&r) => {
-                    Span::styled("+ ", Style::new().fg(Color::Cyan))
+                    Span::styled("+ ", Style::new().fg(app.theme.eligible))
                 }
                 (true, _) => Span::raw("  "),
             };
@@ -807,10 +891,13 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
                 mark,
                 Span::styled(
                     format!("r{} ", entry.revision),
-                    Style::new().fg(Color::Yellow),
+                    Style::new().fg(app.theme.revision),
                 ),
-                Span::styled(format!("{} ", entry.author), Style::new().fg(Color::Cyan)),
-                Span::styled(format!("{date} "), Style::new().fg(Color::Gray)),
+                Span::styled(
+                    format!("{} ", entry.author),
+                    Style::new().fg(app.theme.author),
+                ),
+                Span::styled(format!("{date} "), Style::new().fg(app.theme.dim)),
                 Span::raw(subject.to_string()),
             ]))
         })
@@ -818,7 +905,7 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
     if app.log_is_loading() {
         items.push(ListItem::new(Line::styled(
             "loading…",
-            Style::new().fg(Color::Gray),
+            Style::new().fg(app.theme.dim),
         )));
     }
     let selected = (!visible.is_empty()).then_some(app.log_selected);
@@ -827,7 +914,7 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
         .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Log))
-        .highlight_style(selection_style());
+        .highlight_style(selection_style(app));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -839,7 +926,7 @@ fn draw_commands(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|line| {
             if line.starts_with("  !") {
-                ListItem::new(Line::styled(line.clone(), Style::new().fg(Color::Red)))
+                ListItem::new(Line::styled(line.clone(), Style::new().fg(app.theme.error)))
             } else {
                 ListItem::new(Line::raw(line.clone()))
             }
@@ -851,7 +938,7 @@ fn draw_commands(frame: &mut Frame, app: &App, area: Rect) {
         .with_selected((focused && !lines.is_empty()).then_some(app.command_selected));
     let list = List::new(items)
         .block(panel_block(app, Panel::Commands))
-        .highlight_style(selection_style());
+        .highlight_style(selection_style(app));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -864,14 +951,14 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(format!("Revision:   {}", info.revision)),
             Line::from(format!("Directory:  {}", app.svn.dir().display())),
         ],
-        (Panel::Files, _) => app.main.iter().map(|l| diff_line(l)).collect(),
+        (Panel::Files, _) => app.main.iter().map(|l| diff_line(&app.theme, l)).collect(),
         (Panel::Log, _) if app.log_paths.is_some() || app.diff_base.is_some() => {
-            app.main.iter().map(|l| diff_line(l)).collect()
+            app.main.iter().map(|l| diff_line(&app.theme, l)).collect()
         }
         _ => app.main.iter().map(|l| Line::raw(l.clone())).collect(),
     };
     let block = if app.main_focused {
-        Block::bordered().border_style(focused_style())
+        Block::bordered().border_style(focused_style(app))
     } else {
         Block::bordered()
     };
@@ -885,8 +972,14 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let line = match &app.message {
-        Some(message) => Line::from(Span::styled(message.clone(), Style::new().fg(Color::Red))),
-        None => Line::from(Span::styled(app.key_help(), Style::new().fg(Color::Cyan))),
+        Some(message) => Line::from(Span::styled(
+            message.clone(),
+            Style::new().fg(app.theme.error),
+        )),
+        None => Line::from(Span::styled(
+            app.key_hints(),
+            Style::new().fg(app.theme.hints),
+        )),
     };
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -960,11 +1053,23 @@ pub(crate) mod tests {
 
     #[test]
     fn diff_lines_are_coloured() {
-        assert_eq!(diff_line("+x").style.fg, Some(Color::Green));
-        assert_eq!(diff_line("-x").style.fg, Some(Color::Red));
-        assert_eq!(diff_line("@@ -1 +1 @@").style.fg, Some(Color::Cyan));
-        assert_eq!(diff_line("+++ a.txt").style.fg, Some(Color::White));
-        assert_eq!(diff_line(" x").style.fg, None);
+        assert_eq!(
+            diff_line(&Theme::default(), "+x").style.fg,
+            Some(Color::Green)
+        );
+        assert_eq!(
+            diff_line(&Theme::default(), "-x").style.fg,
+            Some(Color::Red)
+        );
+        assert_eq!(
+            diff_line(&Theme::default(), "@@ -1 +1 @@").style.fg,
+            Some(Color::Cyan)
+        );
+        assert_eq!(
+            diff_line(&Theme::default(), "+++ a.txt").style.fg,
+            Some(Color::White)
+        );
+        assert_eq!(diff_line(&Theme::default(), " x").style.fg, None);
     }
 
     #[test]
@@ -1008,6 +1113,9 @@ pub(crate) mod tests {
         assert!(screen.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
         assert!(screen.contains("Inspired by Jesse Duffield's lazygit"));
         assert!(screen.contains("State folder: none"));
+        // The startup lines push svn's error out of view; a new one shows.
+        app.svn.journal().push("  ! svn: E000: failed");
+        app.follow_journal();
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -1140,6 +1248,45 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("Lock 2 files in the repository."));
         assert!(screen.contains("Comment: mine▏"));
+    }
+
+    #[test]
+    fn the_help_lists_every_action_with_its_key() {
+        let mut app = app();
+        let keys = [("commit".to_string(), "ctrl-k".to_string())].into();
+        app.keymap = crate::keys::Keymap::from_table(&keys).0;
+        app.popup = Some(Popup::Help);
+        let screen = render(&app);
+        assert!(screen.contains("Ctrl-k commit"));
+        assert!(screen.contains("q quit"));
+        assert!(screen.contains("o checkout"));
+    }
+
+    #[test]
+    fn the_theme_colours_the_focused_border_and_the_diff() {
+        let mut app = app();
+        app.theme.active_border = Color::Rgb(1, 2, 3);
+        app.theme.diff_added = Color::Magenta;
+        app.main = vec!["+new".into()];
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        // The Files panel is focused; its border starts on row 4.
+        assert_eq!(buffer[(0, 4)].fg, Color::Rgb(1, 2, 3));
+        assert_eq!(buffer[(36, 1)].fg, Color::Magenta);
+    }
+
+    #[test]
+    fn the_depth_popup_names_the_current_depth_and_selects_the_new_one() {
+        let mut app = app();
+        app.popup = Some(Popup::Depth {
+            path: "docs".into(),
+            current: crate::svn::Depth::Infinity,
+            depth: crate::svn::Depth::Files,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("docs is checked out at infinity."));
+        assert!(screen.contains("  immediates"));
     }
 
     #[test]
@@ -1313,10 +1460,12 @@ pub(crate) mod tests {
             target: "/home/me/trunk".into(),
             field: CheckoutField::Kind,
             export: true,
+            depth: crate::svn::Depth::Files,
         });
         let screen = render(&app);
         assert!(screen.contains("Check out or export"));
         assert!(screen.contains("URL:   file:///r/trunk"));
+        assert!(screen.contains("Depth: empty  [files]  immediates  infinity"));
         assert!(screen.contains("Into:  /home/me/trunk"));
         assert!(screen.contains("checkout  [export]"));
     }

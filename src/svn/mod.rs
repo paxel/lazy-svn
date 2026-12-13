@@ -12,6 +12,64 @@ pub use xml::{
     parse_log, parse_properties, parse_status, parse_status_all,
 };
 
+/// How much of a folder a working copy holds, from nothing to everything below it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Depth {
+    /// Only the folder itself.
+    Empty,
+    /// Its files, no folders.
+    Files,
+    /// Its files and folders, each folder empty.
+    Immediates,
+    /// Everything below it.
+    #[default]
+    Infinity,
+}
+
+impl Depth {
+    pub const ALL: [Depth; 4] = [
+        Depth::Empty,
+        Depth::Files,
+        Depth::Immediates,
+        Depth::Infinity,
+    ];
+
+    /// The name svn uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Depth::Empty => "empty",
+            Depth::Files => "files",
+            Depth::Immediates => "immediates",
+            Depth::Infinity => "infinity",
+        }
+    }
+
+    /// The depth svn calls `name`.
+    pub fn parse(name: &str) -> Option<Depth> {
+        Depth::ALL.into_iter().find(|d| d.name() == name.trim())
+    }
+
+    /// The next depth, round: Space in a popup steps through them.
+    pub fn next(self) -> Depth {
+        match self {
+            Depth::Empty => Depth::Files,
+            Depth::Files => Depth::Immediates,
+            Depth::Immediates => Depth::Infinity,
+            Depth::Infinity => Depth::Empty,
+        }
+    }
+
+    /// The depth before, round.
+    pub fn previous(self) -> Depth {
+        match self {
+            Depth::Empty => Depth::Infinity,
+            Depth::Files => Depth::Empty,
+            Depth::Immediates => Depth::Files,
+            Depth::Infinity => Depth::Immediates,
+        }
+    }
+}
+
 /// What went wrong when running `svn`.
 #[derive(Debug)]
 pub enum SvnError {
@@ -292,13 +350,24 @@ impl Svn {
     }
 
     /// Checks `url` out into the new working copy `target`.
-    pub fn checkout(&self, url: &str, target: &str) -> Result<String> {
-        self.run(&["checkout", "--", url, target])
+    pub fn checkout(&self, url: &str, target: &str, depth: Depth) -> Result<String> {
+        self.run(&["checkout", "--depth", depth.name(), "--", url, target])
+    }
+
+    /// The depth `path` of the working copy is checked out at.
+    pub fn depth(&self, path: &str) -> Result<Depth> {
+        let text = self.run(&["info", "--show-item", "depth", "--", path])?;
+        Depth::parse(&text).ok_or_else(|| SvnError::Parse(format!("unknown depth {text:?}")))
+    }
+
+    /// Makes the working copy hold `path` at `depth`: more is fetched, less is removed.
+    pub fn set_depth(&self, path: &str, depth: Depth) -> Result<String> {
+        self.run(&["update", "--set-depth", depth.name(), "--", path])
     }
 
     /// Writes the files of `url` to `target`, without making it a working copy.
-    pub fn export(&self, url: &str, target: &str) -> Result<String> {
-        self.run(&["export", "--", url, target])
+    pub fn export(&self, url: &str, target: &str, depth: Depth) -> Result<String> {
+        self.run(&["export", "--depth", depth.name(), "--", url, target])
     }
 
     /// Puts the unversioned folder `path` on the server as `url`, as one commit.

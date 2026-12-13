@@ -8,9 +8,10 @@ use std::time::Duration;
 use clap::Parser;
 use lazy_svn::app::{App, editor_command};
 use lazy_svn::cache::cache_dir;
+use lazy_svn::config::config_dir;
 use lazy_svn::external;
 use lazy_svn::recent::state_dir;
-use lazy_svn::svn::Svn;
+use lazy_svn::svn::{Svn, SvnError};
 use lazy_svn::ui;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
@@ -61,15 +62,27 @@ fn main() -> ExitCode {
     let mut app = App::new(Svn::new(cli.path).with_program(cli.svn));
     app.cache_dir = cache_dir;
     app.state_dir = state_dir(std::env::consts::OS, |name| std::env::var(name).ok());
-    // Refuse to start outside a working copy, before the screen is taken over.
-    if let Err(e) = app.svn.info() {
-        eprintln!("lazysvn: {e}");
-        return ExitCode::FAILURE;
+    app.config_dir = config_dir(std::env::consts::OS, |name| std::env::var(name).ok());
+    app.load_config();
+    match app.svn.info() {
+        Ok(_) => {
+            app.remember_working_copy();
+            app.reload();
+            // After the first reload, so the startup lines are the newest in the command log.
+            app.welcome();
+        }
+        // svn ran and refused: outside a working copy, start with the switch popup to
+        // pick or check one out.
+        Err(e @ SvnError::Failed { .. }) => {
+            app.welcome();
+            app.start_outside(&e.to_string());
+        }
+        // svn did not run at all, or the folder is missing.
+        Err(e) => {
+            eprintln!("lazysvn: {e}");
+            return ExitCode::FAILURE;
+        }
     }
-    app.remember_working_copy();
-    app.reload();
-    // After the first reload, so the startup lines are the newest in the command log.
-    app.welcome();
 
     // ratatui::init installs a panic hook that restores the terminal first.
     let mut terminal = ratatui::init();
