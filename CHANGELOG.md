@@ -4,19 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.4.0]
+## [0.5.0]
 
 ### Added
-- Enter on a revision in the Log lists the paths it changed, and the main pane shows the diff of the selected path in that revision; Esc goes back to the revisions ([lsvn-1029](https://github.com/paxel/lazy-svn/issues/32)).
-- `L` on a file in the Files panel, or on a path of an open revision, shows that file's history in the Log panel; Esc goes back to the full log ([lsvn-1030](https://github.com/paxel/lazy-svn/issues/33)).
-- `b` on a file, or on a path of an open revision, shows `svn blame` in the main pane: the revision, author and text of each line ([lsvn-1031](https://github.com/paxel/lazy-svn/issues/34)).
-- `W` in the Log marks the selected revision as the base; every other revision then shows the diff from the base to it, until Esc ([lsvn-1032](https://github.com/paxel/lazy-svn/issues/35)).
-- `U` on a revision in the Log updates what the Log shows to that revision, the whole working copy or the file whose history is open, after a confirmation ([lsvn-1033](https://github.com/paxel/lazy-svn/issues/36)).
-- `t` in the Log takes back the changes of the selected revision, or of one path of an open revision, as local changes (a reverse merge), after a confirmation ([lsvn-1034](https://github.com/paxel/lazy-svn/issues/37)).
-- `w` on a revision in the Log edits its log message on the server; when the repository has no `pre-revprop-change` hook, lazysvn says so ([lsvn-1035](https://github.com/paxel/lazy-svn/issues/38)).
+- A Branches panel [3] lists the branches and tags beside `trunk`, in two tabs switched with `[` and `]`; Enter shows the log of the selected one in the Log panel ([lsvn-1036](https://github.com/paxel/lazy-svn/issues/39)).
+- Space on a branch or tag switches the working copy to it after a confirmation that says how many local changes go along ([lsvn-1037](https://github.com/paxel/lazy-svn/issues/40)).
+- `n` in the Branches panel creates a branch or tag on the server from HEAD or from the revision selected in the Log; the working copy switches to a new branch, never to a new tag ([lsvn-1038](https://github.com/paxel/lazy-svn/issues/41)).
+- `d` on a branch deletes it on the server with the log message typed in; tags cannot be deleted from lazysvn ([lsvn-1039](https://github.com/paxel/lazy-svn/issues/42)).
+- `R` on the working copy panel [1] relocates the working copy to a repository root URL typed over the current one ([lsvn-1040](https://github.com/paxel/lazy-svn/issues/43)).
 
 ### Changed
-- In the Log, Enter opens the revision's changed paths instead of focusing the main pane; `l` still focuses it ([lsvn-1029](https://github.com/paxel/lazy-svn/issues/32)).
+- The Log panel is now [4] and the command log [5] ([lsvn-1036](https://github.com/paxel/lazy-svn/issues/39)).
 
 ---
 

@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
+use crate::branches::BranchTab;
 use crate::cache::LogStore;
 use crate::recent::{self, Recent};
 use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Svn, SvnError};
@@ -61,6 +62,8 @@ pub struct LogTarget {
 pub enum Panel {
     Info,
     Files,
+    /// The project's branches and tags, in two tabs.
+    Branches,
     Log,
     /// The command log under the main pane; Tab passes it by.
     Commands,
@@ -71,6 +74,7 @@ impl Panel {
         match self {
             Panel::Info => "Working copy",
             Panel::Files => "Files",
+            Panel::Branches => "Branches",
             Panel::Log => "Log",
             Panel::Commands => "Command log",
         }
@@ -79,7 +83,8 @@ impl Panel {
     fn next(self) -> Panel {
         match self {
             Panel::Info => Panel::Files,
-            Panel::Files => Panel::Log,
+            Panel::Files => Panel::Branches,
+            Panel::Branches => Panel::Log,
             Panel::Log | Panel::Commands => Panel::Info,
         }
     }
@@ -88,7 +93,8 @@ impl Panel {
         match self {
             Panel::Info => Panel::Log,
             Panel::Files => Panel::Info,
-            Panel::Log => Panel::Files,
+            Panel::Branches => Panel::Files,
+            Panel::Log => Panel::Branches,
             Panel::Commands => Panel::Log,
         }
     }
@@ -99,12 +105,22 @@ impl Panel {
 pub enum Pending {
     /// `svn update -r revision path`.
     UpdateTo { revision: u64, path: String },
+    /// `svn switch url`: the working copy moves to another branch or tag.
+    Switch { url: String },
     /// `svn merge -c -revision source target`: takes a revision's changes back.
     Undo {
         revision: u64,
         source: String,
         target: String,
     },
+}
+
+/// The line of the new branch or tag popup that takes the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyField {
+    Name,
+    Message,
+    Source,
 }
 
 /// A window over the panels that takes the keys while it is open.
@@ -114,6 +130,25 @@ pub enum Popup {
     Commit { message: String },
     /// The new log message of a revision being typed.
     Reword { revision: u64, message: String },
+    /// A new branch or tag: its name, the log message and where it is copied from.
+    NewCopy {
+        tab: BranchTab,
+        name: String,
+        message: String,
+        field: CopyField,
+        /// The revision selected in the Log, which can be copied instead of HEAD.
+        selected: Option<u64>,
+        /// Copy `selected` instead of HEAD.
+        from_selected: bool,
+    },
+    /// The log message for deleting a branch on the server.
+    DeleteBranch {
+        name: String,
+        url: String,
+        message: String,
+    },
+    /// The new repository root URL of a working copy whose server moved.
+    Relocate { from: String, to: String },
     /// Asks before a change: `y` runs it, any other key cancels.
     Confirm { question: String, action: Pending },
     /// Asks before `svn revert` throws local changes away.
@@ -208,6 +243,32 @@ fn half_page(height: u16) -> usize {
     (usize::from(height.saturating_sub(2)) / 2).max(1)
 }
 
+/// The branches and tags of the project, or why they could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchLists {
+    pub branches: std::result::Result<Vec<String>, String>,
+    pub tags: std::result::Result<Vec<String>, String>,
+}
+
+impl Default for BranchLists {
+    fn default() -> Self {
+        BranchLists {
+            branches: Ok(Vec::new()),
+            tags: Ok(Vec::new()),
+        }
+    }
+}
+
+impl BranchLists {
+    /// The list of `tab`, or the error reading it.
+    pub fn of(&self, tab: BranchTab) -> &std::result::Result<Vec<String>, String> {
+        match tab {
+            BranchTab::Branches => &self.branches,
+            BranchTab::Tags => &self.tags,
+        }
+    }
+}
+
 pub struct App {
     pub svn: Svn,
     pub focus: Panel,
@@ -242,6 +303,14 @@ pub struct App {
     pub diff_base: Option<u64>,
     /// The file whose history the Log shows; `None` shows the working copy's.
     pub log_target: Option<LogTarget>,
+    /// The project root above `trunk`, `branches` and `tags`; `None` without that layout.
+    pub branch_root: Option<String>,
+    /// The tab the Branches panel shows.
+    pub branch_tab: BranchTab,
+    pub branch_lists: BranchLists,
+    pub branch_selected: usize,
+    /// The branches and tags being read in the background.
+    branches_loading: Option<Receiver<BranchLists>>,
     /// The working copy's log while a file's history stands in for it.
     saved_history: Option<SavedLog>,
     /// Where the log is kept between starts; `None` keeps nothing.
@@ -295,6 +364,11 @@ impl App {
             log_paths: None,
             diff_base: None,
             log_target: None,
+            branch_root: None,
+            branch_tab: BranchTab::Branches,
+            branch_lists: BranchLists::default(),
+            branch_selected: 0,
+            branches_loading: None,
             saved_history: None,
             cache_dir: None,
             state_dir: None,
@@ -490,7 +564,239 @@ impl App {
         self.saved_history = None;
         self.log_store = self.open_log_store();
         self.load_stored_log();
+        self.read_branches();
         self.show_selected();
+    }
+
+    /// Reads the project's branches and tags in the background.
+    fn read_branches(&mut self) {
+        self.branch_root = self
+            .info
+            .as_ref()
+            .and_then(|i| crate::branches::project_root(&i.url));
+        self.branch_lists = BranchLists::default();
+        self.branches_loading = None;
+        let Some(root) = self.branch_root.clone() else {
+            return;
+        };
+        let svn = self.svn.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let read = |tab: BranchTab| {
+                svn.list_folders(&format!("{root}/{}", tab.folder()))
+                    .map_err(|e| e.to_string())
+            };
+            let lists = BranchLists {
+                branches: read(BranchTab::Branches),
+                tags: read(BranchTab::Tags),
+            };
+            // The receiver is gone when a reload started over.
+            let _ = sender.send(lists);
+        });
+        self.branches_loading = Some(receiver);
+    }
+
+    pub fn branches_loading(&self) -> bool {
+        self.branches_loading.is_some()
+    }
+
+    /// Takes the branches and tags once they are read. Returns whether they were.
+    fn take_branches(&mut self) -> bool {
+        let Some(receiver) = &self.branches_loading else {
+            return false;
+        };
+        let lists = match receiver.try_recv() {
+            Ok(lists) => lists,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => BranchLists {
+                branches: Err("the branch reader stopped".into()),
+                tags: Err("the branch reader stopped".into()),
+            },
+        };
+        self.branches_loading = None;
+        self.branch_lists = lists;
+        self.branch_selected = self
+            .branch_selected
+            .min(self.branch_names().len().saturating_sub(1));
+        if self.focus == Panel::Branches {
+            self.show_selected();
+        }
+        true
+    }
+
+    /// The names the Branches panel lists in its current tab.
+    pub fn branch_names(&self) -> &[String] {
+        match self.branch_lists.of(self.branch_tab) {
+            Ok(names) => names,
+            Err(_) => &[],
+        }
+    }
+
+    /// The selected branch's or tag's counterpart of the working copy's folder: the
+    /// branch itself, or the same folder inside it for a checkout below the top.
+    fn selected_branch_target(&self) -> Option<String> {
+        let url = self.selected_branch_url()?;
+        let inner = self
+            .info
+            .as_ref()
+            .and_then(|i| crate::branches::line_and_inner(&i.url))
+            .map(|(_, inner)| inner)
+            .unwrap_or_default();
+        Some(if inner.is_empty() {
+            url
+        } else {
+            format!("{url}/{inner}")
+        })
+    }
+
+    /// The URL of the selected branch or tag.
+    fn selected_branch_url(&self) -> Option<String> {
+        let root = self.branch_root.as_ref()?;
+        let name = self.branch_names().get(self.branch_selected)?;
+        Some(crate::branches::url_of(root, self.branch_tab, name))
+    }
+
+    /// How many files have local changes; unversioned files do not count.
+    fn local_changes(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| !matches!(f.item, Item::Normal | Item::Unversioned))
+            .count()
+    }
+
+    /// Asks before switching the working copy to the selected branch or tag.
+    fn ask_switch_branch(&mut self) {
+        let Some(url) = self.selected_branch_target() else {
+            return;
+        };
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        let along = match self.local_changes() {
+            0 => "No local changes.".to_string(),
+            1 => "1 local change goes along.".to_string(),
+            n => format!("{n} local changes go along."),
+        };
+        self.popup = Some(Popup::Confirm {
+            question: format!(
+                "Switch the working copy to {}/{name}? {along}",
+                self.branch_tab.folder()
+            ),
+            action: Pending::Switch { url },
+        });
+    }
+
+    /// Opens the popup for a new branch or tag, of the tab the Branches panel shows.
+    fn ask_new_copy(&mut self) {
+        if self.focus != Panel::Branches || self.branch_root.is_none() {
+            return;
+        }
+        self.popup = Some(Popup::NewCopy {
+            tab: self.branch_tab,
+            name: String::new(),
+            message: String::new(),
+            field: CopyField::Name,
+            selected: self.selected_log_entry().map(|e| e.revision),
+            from_selected: false,
+        });
+    }
+
+    /// Copies the working copy's line (trunk or a branch), at HEAD or at `revision`, to
+    /// a new branch or tag `name` on the server. The working copy switches to a new
+    /// branch, never to a tag.
+    fn create_copy(&mut self, tab: BranchTab, name: &str, message: &str, revision: Option<u64>) {
+        let Some(root) = &self.branch_root else {
+            return;
+        };
+        let Some((line, inner)) = self
+            .info
+            .as_ref()
+            .and_then(|i| crate::branches::line_and_inner(&i.url))
+        else {
+            return;
+        };
+        let to = crate::branches::url_of(root, tab, name);
+        let mut result = self.svn.copy_url(&line, revision, &to, message);
+        if result.is_ok() && tab == BranchTab::Branches {
+            let target = if inner.is_empty() {
+                to
+            } else {
+                format!("{to}/{inner}")
+            };
+            result = self.svn.switch(&target);
+        }
+        self.after_change(result);
+    }
+
+    /// Asks for the log message of deleting the selected branch. Tags are never deleted,
+    /// nor the branch the working copy is on.
+    fn ask_delete_branch(&mut self) {
+        if self.branch_tab == BranchTab::Tags {
+            self.message = Some("Tags cannot be deleted from lazysvn.".to_string());
+            return;
+        }
+        let Some(url) = self.selected_branch_url() else {
+            return;
+        };
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        let on_it = self
+            .info
+            .as_ref()
+            .is_some_and(|i| i.url == url || i.url.starts_with(&format!("{url}/")));
+        if on_it {
+            self.message = Some(format!(
+                "The working copy is on branches/{name}: switch away from it first."
+            ));
+            return;
+        }
+        self.popup = Some(Popup::DeleteBranch {
+            name,
+            url,
+            message: String::new(),
+        });
+    }
+
+    /// Opens the popup for the new repository root URL, filled in with the current one.
+    fn ask_relocate(&mut self) {
+        if let Some(root) = self.info.as_ref().map(|i| i.root.clone()) {
+            self.popup = Some(Popup::Relocate {
+                from: root.clone(),
+                to: root,
+            });
+        }
+    }
+
+    /// Shows the other tab of the Branches panel.
+    fn switch_branch_tab(&mut self) {
+        if self.focus != Panel::Branches {
+            return;
+        }
+        self.branch_tab = self.branch_tab.other();
+        self.branch_selected = 0;
+        self.show_selected();
+    }
+
+    /// Shows the selected branch's or tag's log in the Log panel.
+    fn open_branch_log(&mut self) {
+        let Some(url) = self.selected_branch_url() else {
+            return;
+        };
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        self.open_log(LogTarget {
+            arg: url,
+            wc_path: None,
+            label: format!("{}/{name}", self.branch_tab.folder()),
+        });
     }
 
     /// Reads the Files list: the changes, or every file when `all_files` is on.
@@ -605,7 +911,7 @@ impl App {
 
     /// Takes a finished log page, if any. Returns whether the screen changed.
     pub fn tick(&mut self) -> bool {
-        let journal = self.follow_journal();
+        let journal = self.follow_journal() | self.take_branches();
         let Some((read, receiver)) = &self.log_loading else {
             return journal;
         };
@@ -736,6 +1042,7 @@ impl App {
                 .cloned()
                 .into_iter()
                 .collect(),
+            Panel::Branches => self.selected_branch_url().into_iter().collect(),
             Panel::Info => Vec::new(),
         };
     }
@@ -835,9 +1142,13 @@ impl App {
 
     /// Shows the history of the selected file in the Log, in place of the working copy's.
     fn open_history(&mut self) {
-        let Some(target) = self.history_target() else {
-            return;
-        };
+        if let Some(target) = self.history_target() {
+            self.open_log(target);
+        }
+    }
+
+    /// Shows the log of `target` in the Log, in place of the working copy's.
+    fn open_log(&mut self, target: LogTarget) {
         self.end_search();
         self.log_filter.clear();
         self.log_paths = None;
@@ -968,6 +1279,7 @@ impl App {
                 None => Some((self.log_selected, self.visible_log().len())),
             },
             Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
+            Panel::Branches => Some((self.branch_selected, self.branch_names().len())),
             Panel::Info => None,
         }
     }
@@ -997,6 +1309,7 @@ impl App {
                 }
             }
             Panel::Commands => self.command_selected = index,
+            Panel::Branches => self.branch_selected = index,
             Panel::Info => {}
         }
         self.show_selected();
@@ -1022,6 +1335,7 @@ impl App {
             Panel::Files => self.areas.files,
             Panel::Log => self.areas.log,
             Panel::Commands => self.areas.commands,
+            Panel::Branches => self.areas.branches,
             Panel::Info => self.areas.info,
         };
         half_page(area.height)
@@ -1160,6 +1474,83 @@ impl App {
                 }
                 self.popup = Some(Popup::Reword { revision, message });
             }
+            Popup::NewCopy {
+                tab,
+                mut name,
+                mut message,
+                mut field,
+                selected,
+                mut from_selected,
+            } => {
+                match (key.code, field) {
+                    (KeyCode::Esc, _) => return,
+                    (KeyCode::Tab, CopyField::Name) => field = CopyField::Message,
+                    (KeyCode::Tab, CopyField::Message) if selected.is_some() => {
+                        field = CopyField::Source
+                    }
+                    (KeyCode::Tab, _) => field = CopyField::Name,
+                    (KeyCode::Enter, _) if name.trim().is_empty() => {
+                        self.message = Some("Type a name first.".to_string());
+                    }
+                    (KeyCode::Enter, _) if message.trim().is_empty() => {
+                        self.message = Some("Type a log message first.".to_string());
+                    }
+                    (KeyCode::Enter, _) => {
+                        let revision = selected.filter(|_| from_selected);
+                        return self.create_copy(tab, name.trim(), &message, revision);
+                    }
+                    (_, CopyField::Source) => {
+                        if matches!(
+                            key.code,
+                            KeyCode::Char(' ' | 'h' | 'l') | KeyCode::Left | KeyCode::Right
+                        ) {
+                            from_selected = !from_selected;
+                        }
+                    }
+                    (_, CopyField::Name) => {
+                        type_into(&mut name, key);
+                    }
+                    (_, CopyField::Message) => {
+                        type_into(&mut message, key);
+                    }
+                }
+                self.popup = Some(Popup::NewCopy {
+                    tab,
+                    name,
+                    message,
+                    field,
+                    selected,
+                    from_selected,
+                });
+            }
+            Popup::DeleteBranch {
+                name,
+                url,
+                mut message,
+            } => match type_into(&mut message, key) {
+                Typed::Esc => {}
+                Typed::Enter if message.trim().is_empty() => {
+                    self.message = Some("Type a log message first.".to_string());
+                    self.popup = Some(Popup::DeleteBranch { name, url, message });
+                }
+                Typed::Enter => {
+                    let result = self.svn.delete_url(&url, &message);
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::DeleteBranch { name, url, message }),
+            },
+            Popup::Relocate { from, mut to } => match type_into(&mut to, key) {
+                Typed::Esc => {}
+                Typed::Enter if to.trim() == from => {
+                    self.message = Some("The URL is unchanged.".to_string());
+                    self.popup = Some(Popup::Relocate { from, to });
+                }
+                Typed::Enter => {
+                    let result = self.svn.relocate(&from, to.trim());
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::Relocate { from, to }),
+            },
             Popup::Confirm { action, .. } => {
                 if key.code == KeyCode::Char('y') {
                     self.run_pending(action);
@@ -1333,6 +1724,7 @@ impl App {
     fn run_pending(&mut self, action: Pending) {
         let result = match &action {
             Pending::UpdateTo { revision, path } => self.svn.update_to(*revision, path),
+            Pending::Switch { url } => self.svn.switch(url),
             Pending::Undo {
                 revision,
                 source,
@@ -1511,14 +1903,19 @@ impl App {
             KeyCode::BackTab => self.focus(self.focus.previous()),
             KeyCode::Char('1') => self.focus(Panel::Info),
             KeyCode::Char('2') => self.focus(Panel::Files),
-            KeyCode::Char('3') => self.focus(Panel::Log),
-            KeyCode::Char('4') if self.show_commands => self.focus(Panel::Commands),
+            KeyCode::Char('3') => self.focus(Panel::Branches),
+            KeyCode::Char('4') => self.focus(Panel::Log),
+            KeyCode::Char('5') if self.show_commands => self.focus(Panel::Commands),
+            KeyCode::Char('[') | KeyCode::Char(']') => self.switch_branch_tab(),
             KeyCode::Char('@') => self.toggle_commands(),
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('d') if control(key) => self.move_by(self.half_list(), true),
             KeyCode::Char('u') if control(key) => self.move_by(self.half_list(), false),
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
+            KeyCode::Char(' ') if self.focus == Panel::Branches => self.ask_switch_branch(),
+            KeyCode::Char('n') => self.ask_new_copy(),
+            KeyCode::Char('d') if self.focus == Panel::Branches => self.ask_delete_branch(),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
             KeyCode::Char('A') => self.toggle_all_files(),
@@ -1536,6 +1933,7 @@ impl App {
             KeyCode::Char('u') => self.update(),
             KeyCode::Char('C') => self.cleanup(),
             KeyCode::Char('R') if self.focus == Panel::Log => self.read_log_again(),
+            KeyCode::Char('R') if self.focus == Panel::Info => self.ask_relocate(),
             KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
                 self.popup = Some(Popup::Commit {
@@ -1543,6 +1941,7 @@ impl App {
                 })
             }
             KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
+            KeyCode::Enter if self.focus == Panel::Branches => self.open_branch_log(),
             KeyCode::Enter if self.focus == Panel::Log && self.log_paths.is_none() => {
                 self.open_paths()
             }
@@ -1581,7 +1980,7 @@ impl App {
             Panel::Files => Some(&mut self.files_filter),
             Panel::Log if self.log_paths.is_some() => None,
             Panel::Log => Some(&mut self.log_filter),
-            Panel::Info | Panel::Commands => None,
+            Panel::Info | Panel::Branches | Panel::Commands => None,
         }
     }
 
@@ -1601,7 +2000,7 @@ impl App {
             Panel::Files => self.file_selected = 0,
             Panel::Log if back => {}
             Panel::Log => self.log_selected = 0,
-            Panel::Info | Panel::Commands => {}
+            Panel::Info | Panel::Branches | Panel::Commands => {}
         }
         self.show_selected();
     }
@@ -1699,6 +2098,7 @@ impl App {
         let panel = [
             (Panel::Info, areas.info),
             (Panel::Files, areas.files),
+            (Panel::Branches, areas.branches),
             (Panel::Log, areas.log),
             (Panel::Commands, areas.commands),
         ]
@@ -1753,10 +2153,15 @@ impl App {
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
             Some(Popup::Confirm { .. }) => return "y: yes  any other key: cancel",
+            Some(Popup::NewCopy { .. }) => {
+                return "Tab: next line  Space: HEAD or the Log's revision  Enter: create  Esc: cancel";
+            }
             Some(Popup::Reword { .. }) => {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::DeleteBranch { .. }) => return "Enter: delete the branch  Esc: cancel",
+            Some(Popup::Relocate { .. }) => return "Enter: relocate  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
             Some(Popup::Switch { .. }) => {
                 return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
@@ -1786,7 +2191,10 @@ impl App {
                 "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
             }
             Panel::Info => {
-                "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
+                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
+            }
+            Panel::Branches => {
+                "[/]: branches/tags  j/k: select  Enter: log  Space: switch  n: new  d: delete"
             }
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
@@ -1817,11 +2225,15 @@ pub(crate) mod tests {
         let mut app = app();
         assert_eq!(app.focus, Panel::Files);
         app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Panel::Branches);
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Info);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Panel::Log);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Panel::Branches);
     }
 
     #[test]
@@ -1830,6 +2242,8 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('1')));
         assert_eq!(app.focus, Panel::Info);
         app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.focus, Panel::Branches);
+        app.handle_key(key(KeyCode::Char('4')));
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.focus, Panel::Files);
@@ -2098,7 +2512,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Enter));
         app.handle_key(key(KeyCode::Tab));
         assert!(!app.main_focused);
-        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(app.focus, Panel::Branches);
     }
 
     fn many_files(app: &mut App, count: usize) {
@@ -2133,12 +2547,12 @@ pub(crate) mod tests {
         let mut app = app();
         many_files(&mut app, 30);
         app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30), true);
-        // The Files panel is 13 rows high: 11 inside the border, half of it 5.
+        // The Files panel is 10 rows high: 8 inside the border, half of it 4.
         app.handle_key(ctrl('d'));
-        assert_eq!(app.file_selected, 5);
+        assert_eq!(app.file_selected, 4);
         app.handle_key(ctrl('d'));
         app.handle_key(ctrl('u'));
-        assert_eq!(app.file_selected, 5);
+        assert_eq!(app.file_selected, 4);
         assert!(app.marks.is_empty());
         assert!(!app.quit);
     }
@@ -2545,8 +2959,8 @@ pub(crate) mod tests {
         app.handle_mouse(click(3, 4));
         app.handle_mouse(click(3, 9));
         assert_eq!(app.file_selected, 2);
-        // The Log panel starts at row 17; its third revision is drawn on row 20.
-        app.handle_mouse(click(3, 20));
+        // The Log panel starts at row 19; its third revision is drawn on row 22.
+        app.handle_mouse(click(3, 22));
         assert_eq!(app.focus, Panel::Log);
         assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1));
         app.handle_mouse(click(3, 1));
@@ -2563,13 +2977,13 @@ pub(crate) mod tests {
         screen(&mut app);
         many_files(&mut app, 30);
         app.handle_key(key(KeyCode::Char('G')));
-        // 11 rows shown, the last one selected: the list shows f19 to f29.
+        // 8 rows shown, the last one selected: the list shows f22 to f29.
         assert_eq!(
             list_offset(app.file_selected, inner_rows(app.areas.files)),
-            19
+            22
         );
         app.handle_mouse(click(3, 5));
-        assert_eq!(app.file_selected, 19);
+        assert_eq!(app.file_selected, 22);
     }
 
     #[test]
@@ -2609,7 +3023,7 @@ pub(crate) mod tests {
     #[test]
     fn four_focuses_the_command_log_and_at_hides_it() {
         let mut app = app();
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Char('5')));
         assert_eq!(app.focus, Panel::Commands);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Info);
@@ -2617,7 +3031,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('@')));
         assert!(!app.show_commands);
         assert_eq!(app.focus, Panel::Files);
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Char('5')));
         assert_eq!(app.focus, Panel::Files);
         app.handle_key(key(KeyCode::Char('@')));
         assert!(app.show_commands);
@@ -2633,7 +3047,7 @@ pub(crate) mod tests {
         assert!(app.follow_journal());
         assert!(!app.follow_journal());
         assert_eq!(app.command_selected, 4);
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Char('5')));
         assert_eq!(app.main, ["line 4"]);
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.main, ["line 3"]);
@@ -2763,7 +3177,7 @@ pub(crate) mod tests {
         assert_eq!(app.file_selected, 0);
         app.handle_key(key(KeyCode::Char('A')));
         assert!(!app.all_files);
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Char('A')));
         assert!(!app.all_files);
     }
@@ -2789,7 +3203,7 @@ pub(crate) mod tests {
         assert!(matches!(&app.popup, Some(Popup::Rename { to, .. }) if to == "q"));
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.popup, None);
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Char('m')));
         assert_eq!(app.popup, None);
     }
@@ -2854,7 +3268,7 @@ pub(crate) mod tests {
                     .is_some_and(|m| m.ends_with("is not a file to edit."))
             );
         }
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Char('e')));
         assert_eq!(app.external, None);
     }
@@ -3112,6 +3526,178 @@ pub(crate) mod tests {
         let stored = app.log_store.as_ref().unwrap().read().unwrap();
         assert_eq!(stored[1].message, "Better");
         assert_eq!(stored.len(), 2);
+    }
+
+    /// An app on trunk with two branches and one tag read.
+    fn with_branches() -> App {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.branch_root = Some("file:///nonexistent".into());
+        app.branch_lists = BranchLists {
+            branches: Ok(vec!["fix".into(), "ui".into()]),
+            tags: Ok(vec!["1.0".into()]),
+        };
+        app.focus = Panel::Branches;
+        app
+    }
+
+    #[test]
+    fn the_branches_panel_has_two_tabs_and_enter_shows_a_log() {
+        let mut app = with_branches();
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.main, ["file:///nonexistent/branches/ui"]);
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.branch_tab, BranchTab::Tags);
+        assert_eq!(app.branch_selected, 0);
+        assert_eq!(app.main, ["file:///nonexistent/tags/1.0"]);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(
+            app.log_target,
+            Some(LogTarget {
+                arg: "file:///nonexistent/tags/1.0".into(),
+                wc_path: None,
+                label: "tags/1.0".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.log_target, None);
+    }
+
+    #[test]
+    fn space_asks_before_switching_and_counts_the_local_changes() {
+        let mut app = with_branches();
+        app.files = vec![
+            FileStatus {
+                path: "a".into(),
+                item: Item::Modified,
+            },
+            FileStatus {
+                path: "b".into(),
+                item: Item::Unversioned,
+            },
+        ];
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Confirm {
+                question: "Switch the working copy to branches/fix? 1 local change goes along."
+                    .into(),
+                action: Pending::Switch {
+                    url: "file:///nonexistent/branches/fix".into()
+                }
+            })
+        );
+        assert!(app.marks.is_empty());
+    }
+
+    #[test]
+    fn n_opens_a_new_branch_popup_that_needs_a_name_and_a_message() {
+        let mut app = with_branches();
+        app.add_log_page(Ok(vec![entry(7)]));
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a name first."));
+        for c in "new".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a log message first."));
+        app.handle_key(key(KeyCode::Char('m')));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::NewCopy {
+                tab: BranchTab::Branches,
+                name: "new".into(),
+                message: "m".into(),
+                field: CopyField::Source,
+                selected: Some(7),
+                from_selected: true
+            })
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.popup, None);
+        assert!(app.command_lines().iter().any(|l| l.ends_with(
+            "copy -r 7 -m m -- file:///nonexistent/trunk file:///nonexistent/branches/new"
+        )));
+    }
+
+    #[test]
+    fn d_deletes_only_a_branch_the_working_copy_is_not_on() {
+        let mut app = with_branches();
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::DeleteBranch {
+                name: "fix".into(),
+                url: "file:///nonexistent/branches/fix".into(),
+                message: String::new()
+            })
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a log message first."));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+        if let Some(info) = &mut app.info {
+            info.url = "file:///nonexistent/branches/fix/src".into();
+        }
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.popup, None);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("The working copy is on branches/fix: switch away from it first.")
+        );
+        app.handle_key(key(KeyCode::Char(']')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Tags cannot be deleted from lazysvn.")
+        );
+    }
+
+    #[test]
+    fn shift_r_on_the_working_copy_asks_for_the_new_root() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Info;
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Relocate {
+                from: "file:///nonexistent".into(),
+                to: "file:///nonexistent".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("The URL is unchanged."));
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.popup, None);
+        assert!(
+            app.command_lines()
+                .iter()
+                .any(|l| l.ends_with("relocate -- file:///nonexistent file:///nonexistent2"))
+        );
+    }
+
+    #[test]
+    fn the_branches_come_from_the_folders_beside_trunk() {
+        let mut app = App::new(Svn::new(".").with_program("true"));
+        app.info = Some(trunk());
+        app.read_branches();
+        assert_eq!(app.branch_root.as_deref(), Some("file:///nonexistent"));
+        while app.branches_loading() {
+            app.tick();
+        }
+        assert_eq!(app.branch_lists, BranchLists::default());
+        assert!(
+            app.command_lines()
+                .iter()
+                .any(|l| l.ends_with("list -- file:///nonexistent/branches"))
+        );
     }
 
     #[test]

@@ -203,6 +203,41 @@ impl Svn {
         }
     }
 
+    /// Points the working copy at `url`, another branch or tag of the same project. Local
+    /// changes go along.
+    pub fn switch(&self, url: &str) -> Result<String> {
+        self.run(&["switch", "--", url, "."])
+    }
+
+    /// Copies `from`, at HEAD or at `revision`, to `to` in the repository, as one commit
+    /// with `message`: a new branch or tag. The revision follows `from`'s history back, so
+    /// a branch can be copied as it was before it existed.
+    pub fn copy_url(
+        &self,
+        from: &str,
+        revision: Option<u64>,
+        to: &str,
+        message: &str,
+    ) -> Result<String> {
+        let revision = revision.map_or("HEAD".to_string(), |r| r.to_string());
+        self.run(&["copy", "-r", &revision, "-m", message, "--", from, to])
+    }
+
+    /// Deletes `url` on the server, as one commit with `message`.
+    pub fn delete_url(&self, url: &str, message: &str) -> Result<String> {
+        self.run(&["delete", "-m", message, "--", url])
+    }
+
+    /// Points the working copy at a repository that moved from `from` to `to`.
+    pub fn relocate(&self, from: &str, to: &str) -> Result<String> {
+        self.run(&["relocate", "--", from, to])
+    }
+
+    /// The folders directly under `url`, such as the branches of a project.
+    pub fn list_folders(&self, url: &str) -> Result<Vec<String>> {
+        Ok(crate::branches::folders(&self.run(&["list", "--", url])?))
+    }
+
     /// The svn client's version, such as `1.14.5`.
     pub fn version(&self) -> Result<String> {
         Ok(self.run(&["--version", "--quiet"])?.trim().to_string())
