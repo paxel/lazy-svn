@@ -345,10 +345,14 @@ build
                     path: "a.txt".into(),
                     item: Item::Modified
                 },
+                FileStatus {
+                    path: "ext".into(),
+                    item: Item::External
+                },
             ]
         );
         assert_eq!(Item::Normal.letter(), ' ');
-        assert_eq!(parse_status(xml).unwrap().len(), 1);
+        assert_eq!(parse_status(xml).unwrap().len(), 2);
     }
 
     #[test]
