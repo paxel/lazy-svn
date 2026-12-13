@@ -480,3 +480,99 @@ fn shift_r_relocates_a_working_copy_whose_repository_moved() {
     assert_eq!(app.message, None);
     assert_eq!(app.info.as_ref().unwrap().root, new_root);
 }
+
+#[test]
+fn a_tag_from_an_older_revision_works_on_a_branch_too() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "old\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let root = with_branch(&f);
+    f.svn(&["switch", "-q", &format!("{root}/branches/fix")]);
+    f.write("a.txt", "new\n");
+    f.svn(&["commit", "-q", "-m", "Change a on fix"]);
+    f.svn(&["update", "-q"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    read_branches(&mut app);
+    while app.log_is_loading() {
+        app.tick();
+    }
+    // The Log of the branch goes back to trunk's "Add a", from before the branch.
+    press(&mut app, KeyCode::Char('4'));
+    app.log_selected = app.log.iter().position(|e| e.message == "Add a").unwrap();
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char(']'));
+    press(&mut app, KeyCode::Char('n'));
+    type_text(&mut app, "old");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "Tag old");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    let output = std::process::Command::new("svn")
+        .args(["cat", &format!("{root}/tags/old/a.txt")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "old\n");
+}
+
+#[test]
+fn a_checkout_below_trunk_branches_and_switches_the_whole_line() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    std::fs::create_dir(f.wc.join("src")).unwrap();
+    f.write("src/a.txt", "a\n");
+    f.write("top.txt", "t\n");
+    f.svn(&["add", "-q", "src", "top.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add src and top"]);
+    let root = with_branch(&f);
+    let sub = f.wc.parent().unwrap().join("sub-wc");
+    common::run(
+        f.wc.parent().unwrap(),
+        "svn",
+        &[
+            "checkout",
+            "-q",
+            &format!("{}/src", f.url),
+            sub.to_str().unwrap(),
+        ],
+    );
+    let mut app = App::new(Svn::new(&sub));
+    app.reload();
+    read_branches(&mut app);
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('n'));
+    type_text(&mut app, "whole");
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "Branch whole");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(
+        app.info.as_ref().unwrap().url,
+        format!("{root}/branches/whole/src")
+    );
+    let output = std::process::Command::new("svn")
+        .args(["cat", &format!("{root}/branches/whole/top.txt")])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "t\n");
+
+    read_branches(&mut app);
+    app.branch_selected = app.branch_names().iter().position(|n| n == "fix").unwrap();
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(
+        app.info.as_ref().unwrap().url,
+        format!("{root}/branches/fix/src")
+    );
+}

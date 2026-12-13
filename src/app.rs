@@ -703,21 +703,29 @@ impl App {
         });
     }
 
-    /// Copies the working copy's URL, at HEAD or at `revision`, to a new branch or tag
-    /// `name` on the server. The working copy switches to a new branch, never to a tag.
+    /// Copies the working copy's line (trunk or a branch), at HEAD or at `revision`, to
+    /// a new branch or tag `name` on the server. The working copy switches to a new
+    /// branch, never to a tag.
     fn create_copy(&mut self, tab: BranchTab, name: &str, message: &str, revision: Option<u64>) {
-        let (Some(root), Some(url)) = (&self.branch_root, self.info.as_ref().map(|i| &i.url))
+        let Some(root) = &self.branch_root else {
+            return;
+        };
+        let Some((line, inner)) = self
+            .info
+            .as_ref()
+            .and_then(|i| crate::branches::line_and_inner(&i.url))
         else {
             return;
         };
-        let from = match revision {
-            Some(revision) => format!("{url}@{revision}"),
-            None => url.clone(),
-        };
         let to = crate::branches::url_of(root, tab, name);
-        let mut result = self.svn.copy_url(&from, &to, message);
+        let mut result = self.svn.copy_url(&line, revision, &to, message);
         if result.is_ok() && tab == BranchTab::Branches {
-            result = self.svn.switch(&to);
+            let target = if inner.is_empty() {
+                to
+            } else {
+                format!("{to}/{inner}")
+            };
+            result = self.svn.switch(&target);
         }
         self.after_change(result);
     }
@@ -3613,7 +3621,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.popup, None);
         assert!(app.command_lines().iter().any(|l| l.ends_with(
-            "copy -m m -- file:///nonexistent/trunk@7 file:///nonexistent/branches/new"
+            "copy -r 7 -m m -- file:///nonexistent/trunk file:///nonexistent/branches/new"
         )));
     }
 

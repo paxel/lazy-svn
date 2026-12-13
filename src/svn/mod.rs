@@ -209,10 +209,18 @@ impl Svn {
         self.run(&["switch", "--", url, "."])
     }
 
-    /// Copies `from` to `to` in the repository, as one commit with `message`: a new
-    /// branch or tag.
-    pub fn copy_url(&self, from: &str, to: &str, message: &str) -> Result<String> {
-        self.run(&["copy", "-m", message, "--", from, to])
+    /// Copies `from`, at HEAD or at `revision`, to `to` in the repository, as one commit
+    /// with `message`: a new branch or tag. The revision follows `from`'s history back, so
+    /// a branch can be copied as it was before it existed.
+    pub fn copy_url(
+        &self,
+        from: &str,
+        revision: Option<u64>,
+        to: &str,
+        message: &str,
+    ) -> Result<String> {
+        let revision = revision.map_or("HEAD".to_string(), |r| r.to_string());
+        self.run(&["copy", "-r", &revision, "-m", message, "--", from, to])
     }
 
     /// Deletes `url` on the server, as one commit with `message`.
