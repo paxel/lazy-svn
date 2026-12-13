@@ -1062,9 +1062,11 @@ fn s_stashes_the_local_changes_and_space_in_the_stash_puts_them_back() {
     }
     let f = Fixture::new();
     f.write("a.txt", "a\n");
-    f.svn(&["add", "-q", "a.txt"]);
+    std::fs::write(f.wc.join("b.bin"), b"\0\x01bin").unwrap();
+    f.svn(&["add", "-q", "a.txt", "b.bin"]);
     f.svn(&["commit", "-q", "-m", "Add a"]);
     f.write("a.txt", "a2\n");
+    std::fs::write(f.wc.join("b.bin"), b"\0\x02new").unwrap();
     f.write("new.txt", "n\n");
     f.svn(&["add", "-q", "new.txt"]);
     let state = tempfile::tempdir().unwrap();
@@ -1077,6 +1079,7 @@ fn s_stashes_the_local_changes_and_space_in_the_stash_puts_them_back() {
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.message.as_deref(), Some("Stashed as wip."));
     assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a\n");
+    assert_eq!(std::fs::read(f.wc.join("b.bin")).unwrap(), b"\0\x01bin");
     assert!(!f.wc.join("new.txt").exists());
     assert!(app.files.is_empty(), "{:?}", app.files);
     assert_eq!(app.stashes.len(), 1);
@@ -1091,6 +1094,7 @@ fn s_stashes_the_local_changes_and_space_in_the_stash_puts_them_back() {
         std::fs::read_to_string(f.wc.join("new.txt")).unwrap(),
         "n\n"
     );
+    assert_eq!(std::fs::read(f.wc.join("b.bin")).unwrap(), b"\0\x02new");
     assert!(app.stashes.is_empty());
     let added = app.files.iter().find(|s| s.path == "new.txt").unwrap();
     assert_eq!(added.item, lazy_svn::svn::Item::Added);
@@ -1175,4 +1179,30 @@ fn shift_k_locks_a_file_that_needs_a_lock_and_gives_the_lock_back() {
     let file = app.selected_file().unwrap();
     assert_eq!(file.lock, None);
     assert!(file.needs_lock);
+}
+
+#[test]
+fn a_moved_file_is_not_stashed() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.svn(&["move", "-q", "a.txt", "b.txt"]);
+    let state = tempfile::tempdir().unwrap();
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.state_dir = Some(state.path().to_path_buf());
+    app.reload();
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.message.as_deref(),
+        Some("Moved or copied files cannot be stashed: commit or revert them first.")
+    );
+    assert!(app.stashes.is_empty());
+    assert!(f.wc.join("b.txt").exists());
 }

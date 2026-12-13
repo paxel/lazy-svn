@@ -2654,6 +2654,17 @@ impl App {
             return;
         };
         let paths: Vec<String> = self.marks.iter().cloned().collect();
+        // svn's patch of a copy or a move cannot be applied back: its files would be lost.
+        let moved = self
+            .files
+            .iter()
+            .any(|f| f.copied && (paths.is_empty() || paths.contains(&f.path)));
+        if moved {
+            self.message = Some(
+                "Moved or copied files cannot be stashed: commit or revert them first.".to_string(),
+            );
+            return;
+        }
         let patch = match self.svn.diff_git(&paths) {
             Ok(patch) if patch.trim().is_empty() => {
                 self.message = Some("No local changes to stash.".to_string());

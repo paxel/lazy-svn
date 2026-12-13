@@ -55,6 +55,8 @@ pub struct FileStatus {
     /// The file waits for a lock before it can be edited (`svn:needs-lock`): svn keeps
     /// it read-only until then.
     pub needs_lock: bool,
+    /// Added with history: the target of a copy or a move.
+    pub copied: bool,
 }
 
 /// A lock on a file in the repository.
@@ -90,6 +92,7 @@ impl FileStatus {
             changelist: None,
             lock: None,
             needs_lock: false,
+            copied: false,
         }
     }
 }
@@ -208,6 +211,7 @@ fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
             changelist,
             lock,
             needs_lock: false,
+            copied: status.attribute("copied") == Some("true"),
         });
     }
     Ok(files)
