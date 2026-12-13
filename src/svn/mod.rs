@@ -502,12 +502,14 @@ impl Svn {
     }
 
     /// The local changes of `paths`, or of the whole working copy when it is empty, as a
-    /// patch in git's format, which keeps added, deleted and binary files.
-    pub fn diff_git(&self, paths: &[String]) -> Result<String> {
+    /// patch `svn patch` takes back: added and deleted files and property changes
+    /// included. svn's git format is not used: its paths start at the repository root,
+    /// so a checkout below it could not apply them.
+    pub fn diff_patch(&self, paths: &[String]) -> Result<String> {
         if paths.is_empty() {
-            return self.run(&["diff", "--git", "--", "."]);
+            return self.run(&["diff", "--", "."]);
         }
-        self.run(&with_paths(&["diff", "--git", "--"], paths))
+        self.run(&with_paths(&["diff", "--"], paths))
     }
 
     /// Applies the patch `file` to the working copy; with `dry_run` only says what it

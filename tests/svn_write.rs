@@ -1046,7 +1046,12 @@ fn shift_p_writes_a_patch_and_shift_f_applies_it_after_a_dry_run() {
     assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a\n");
     press(&mut app, KeyCode::Char('y'));
     assert_eq!(app.message, None);
-    assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a2\n");
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "a2\n",
+        "{:?}",
+        app.command_lines()
+    );
 }
 
 #[test]

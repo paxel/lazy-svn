@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - The Branches tab lists `trunk` first: Space switches the working copy back to it, Enter shows its log ([lsvn-1059](https://github.com/paxel/lazy-svn/issues/67)).
-- `P` in the Files panel writes the changes of the marked files, or all local changes, to a patch file (`svn diff --git`); `F` shows what a patch file would change and applies it after a confirmation (`svn patch`) ([lsvn-1051](https://github.com/paxel/lazy-svn/issues/54)).
+- `P` in the Files panel writes the changes of the marked files, or all local changes, to a patch file (`svn diff`); `F` shows what a patch file would change and applies it after a confirmation (`svn patch`) ([lsvn-1051](https://github.com/paxel/lazy-svn/issues/54)).
 - A Stash panel [5] under the Log keeps local changes put aside with `s` in the Files panel (the marked files, or all changes), saved as patches in the state folder and reverted; Space puts the selected stash back and drops it, `d` drops it after a confirmation, and the main pane shows its patch. The command log is now [6] ([lsvn-1050](https://github.com/paxel/lazy-svn/issues/53)).
 
 ---
