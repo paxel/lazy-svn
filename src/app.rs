@@ -449,6 +449,10 @@ pub struct App {
     pub cache_dir: Option<std::path::PathBuf>,
     /// Where the recent working copies are kept; `None` keeps nothing.
     pub state_dir: Option<std::path::PathBuf>,
+    /// Where `config.toml` is read from; `None` reads no settings.
+    pub config_dir: Option<std::path::PathBuf>,
+    /// What was wrong in `config.toml`, for the command log.
+    pub config_warnings: Vec<String>,
     /// The stored log of the working copy's repository and path.
     log_store: Option<LogStore>,
     /// The last page was shorter than a full one: there is no older history.
@@ -512,6 +516,8 @@ impl App {
             saved_history: None,
             cache_dir: None,
             state_dir: None,
+            config_dir: None,
+            config_warnings: Vec::new(),
             log_store: None,
             log_done: false,
             main: Vec::new(),
@@ -528,6 +534,15 @@ impl App {
     }
 
     /// Writes the startup lines into the command log: versions, folders, where the keys are.
+    /// Reads `config.toml` from the config folder and takes its settings.
+    pub fn load_config(&mut self) {
+        let Some(dir) = &self.config_dir else {
+            return;
+        };
+        let (_config, warnings) = crate::config::load(dir);
+        self.config_warnings = warnings;
+    }
+
     pub fn welcome(&mut self) {
         let journal = self.svn.journal().clone();
         let version = self.svn.version();
@@ -545,6 +560,13 @@ impl App {
             Some(dir) => format!("State folder: {}", dir.display()),
             None => "State folder: none, recent working copies are not kept".to_string(),
         });
+        journal.push(match &self.config_dir {
+            Some(dir) => format!("Settings: {}", dir.join("config.toml").display()),
+            None => "Settings: none, no config folder".to_string(),
+        });
+        for warning in &self.config_warnings {
+            journal.push(format!("  ! {warning}"));
+        }
         journal.push("The status line shows the keys of the focused panel; @ hides this log.");
         self.follow_journal();
     }
@@ -4424,8 +4446,21 @@ pub(crate) mod tests {
     fn welcome_names_the_version_and_the_cache_folder() {
         let mut app = app();
         app.cache_dir = Some("/tmp/c/lazysvn".into());
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join("config.toml"), "[nope]\n").unwrap();
+        app.config_dir = Some(config.path().to_path_buf());
+        app.load_config();
         app.welcome();
         let lines = app.command_lines();
+        assert!(lines.contains(&format!(
+            "Settings: {}",
+            config.path().join("config.toml").display()
+        )));
+        assert!(
+            lines.contains(
+                &"  ! config.toml: unknown setting nope (known: keys, theme)".to_string()
+            )
+        );
         assert!(lines.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
         assert!(lines.contains(&"Cache folder: /tmp/c/lazysvn".to_string()));
         assert_eq!(app.command_selected, lines.len() - 1);
