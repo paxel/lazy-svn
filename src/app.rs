@@ -99,6 +99,12 @@ impl Panel {
 pub enum Pending {
     /// `svn update -r revision path`.
     UpdateTo { revision: u64, path: String },
+    /// `svn merge -c -revision source target`: takes a revision's changes back.
+    Undo {
+        revision: u64,
+        source: String,
+        target: String,
+    },
 }
 
 /// A window over the panels that takes the keys while it is open.
@@ -1303,6 +1309,11 @@ impl App {
     fn run_pending(&mut self, action: Pending) {
         let result = match &action {
             Pending::UpdateTo { revision, path } => self.svn.update_to(*revision, path),
+            Pending::Undo {
+                revision,
+                source,
+                target,
+            } => self.svn.reverse_merge(*revision, source, target),
         };
         self.after_change(result);
     }
@@ -1341,6 +1352,55 @@ impl App {
         self.popup = Some(Popup::Confirm {
             question: format!("Update {what} to r{revision}?"),
             action: Pending::UpdateTo { revision, path },
+        });
+    }
+
+    /// Asks before taking back the selected revision, or only the selected path of an
+    /// open revision, as local changes.
+    fn ask_undo(&mut self) {
+        if self.focus != Panel::Log {
+            return;
+        }
+        let pending = if self.log_paths.is_some() {
+            let Some((revision, path, source)) = self.selected_change() else {
+                return;
+            };
+            let Some(target) = self.wc_path_of(&path.path) else {
+                self.message = Some(format!("{} is not in this working copy.", path.path));
+                return;
+            };
+            Pending::Undo {
+                revision,
+                source,
+                target,
+            }
+        } else {
+            let Some(revision) = self.selected_log_entry().map(|e| e.revision) else {
+                return;
+            };
+            let Some(source) = self.info.as_ref().map(|i| i.url.clone()) else {
+                return;
+            };
+            Pending::Undo {
+                revision,
+                source,
+                target: ".".to_string(),
+            }
+        };
+        let Pending::Undo {
+            revision, target, ..
+        } = &pending
+        else {
+            return;
+        };
+        let what = if target == "." {
+            "the working copy".to_string()
+        } else {
+            target.clone()
+        };
+        self.popup = Some(Popup::Confirm {
+            question: format!("Take back the changes of r{revision} in {what}, as local changes?"),
+            action: pending,
         });
     }
 
@@ -1391,6 +1451,7 @@ impl App {
             KeyCode::Char('b') => self.blame(),
             KeyCode::Char('W') => self.mark_base(),
             KeyCode::Char('U') => self.ask_update_to(),
+            KeyCode::Char('t') => self.ask_undo(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
@@ -1638,10 +1699,10 @@ impl App {
                 "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
-                "j/k: select  Enter/l: scroll the diff  L: history  b: blame  Esc: back to the revisions"
+                "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
             }
             Panel::Log => {
-                "j/k: select  Enter: changed files  l: details  /: filter  W: compare  U: update to  R: read again"
+                "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  R: read again"
             }
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
@@ -2899,6 +2960,35 @@ pub(crate) mod tests {
             app.message.as_deref(),
             Some("/branches/b/x.txt is not in this working copy.")
         );
+    }
+
+    #[test]
+    fn t_asks_before_taking_back_a_revision_or_one_of_its_paths() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(5)]));
+        app.handle_key(key(KeyCode::Char('t')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Confirm {
+                question: "Take back the changes of r5 in the working copy, as local changes?"
+                    .into(),
+                action: Pending::Undo {
+                    revision: 5,
+                    source: "file:///nonexistent/trunk".into(),
+                    target: ".".into()
+                }
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('t')));
+        assert!(matches!(
+            &app.popup,
+            Some(Popup::Confirm { action: Pending::Undo { source, target, .. }, .. })
+                if source == "file:///nonexistent/trunk/a.txt@5" && target == "a.txt"
+        ));
     }
 
     #[test]

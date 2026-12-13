@@ -263,3 +263,32 @@ fn shift_u_updates_a_file_to_an_older_revision() {
         "old\n"
     );
 }
+
+#[test]
+fn t_takes_back_a_revision_as_local_changes() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "keep\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "mistake\n");
+    f.svn(&["commit", "-q", "-m", "Oops"]);
+    f.svn(&["update", "-q"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    while app.log_is_loading() {
+        app.tick();
+    }
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('t'));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "keep\n"
+    );
+    assert!(app.files.iter().any(|f| f.path == "a.txt"));
+}

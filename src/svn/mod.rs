@@ -304,6 +304,13 @@ impl Svn {
         self.run(&["update", "-r", &revision, "--", path])
     }
 
+    /// Takes back what `revision` changed in `source` (a URL), as local changes to
+    /// `target` in the working copy: a reverse merge.
+    pub fn reverse_merge(&self, revision: u64, source: &str, target: &str) -> Result<String> {
+        let change = format!("-{revision}");
+        self.run(&["merge", "-c", &change, "--", source, target])
+    }
+
     /// Removes stale working-copy locks and finishes interrupted operations.
     pub fn cleanup(&self) -> Result<String> {
         self.run(&["cleanup"])
