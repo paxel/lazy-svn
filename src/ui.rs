@@ -1075,6 +1075,9 @@ pub(crate) mod tests {
         assert!(screen.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
         assert!(screen.contains("Inspired by Jesse Duffield's lazygit"));
         assert!(screen.contains("State folder: none"));
+        // The startup lines push svn's error out of view; a new one shows.
+        app.svn.journal().push("  ! svn: E000: failed");
+        app.follow_journal();
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         let buffer = terminal.backend().buffer();
