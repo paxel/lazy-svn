@@ -955,6 +955,22 @@ impl App {
         }
     }
 
+    /// Opens the selected file in the editor; the main loop reloads when it exits.
+    fn edit_selected(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let Some(file) = self.selected_file() else {
+            return;
+        };
+        let path = self.svn.dir().join(&file.path);
+        if path.is_file() {
+            self.external = Some(External::Edit { path });
+        } else {
+            self.message = Some(format!("{} is not a file to edit.", file.path));
+        }
+    }
+
     /// Opens the ignore popup with the selected file's name filled in.
     fn ask_ignore(&mut self) {
         if self.focus != Panel::Files {
@@ -1063,6 +1079,7 @@ impl App {
             KeyCode::Char('A') => self.toggle_all_files(),
             KeyCode::Char('m') => self.ask_rename(),
             KeyCode::Char('i') => self.ask_ignore(),
+            KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
@@ -1282,7 +1299,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  m: move  i: ignore  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  R: resolve  A: all files  /: filter"
             }
             Panel::Log => {
                 "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
@@ -2318,6 +2335,42 @@ pub(crate) mod tests {
         app.files[0].path = "top.log".into();
         app.handle_key(key(KeyCode::Char('i')));
         assert!(matches!(&app.popup, Some(Popup::Ignore { folder, .. }) if folder == "."));
+    }
+
+    #[test]
+    fn e_opens_the_selected_file_but_not_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let mut app = App::new(Svn::new(dir.path()));
+        app.files = ["a.txt", "sub", "gone.txt"]
+            .iter()
+            .map(|p| FileStatus {
+                path: p.to_string(),
+                item: Item::Normal,
+            })
+            .collect();
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(
+            app.external,
+            Some(External::Edit {
+                path: dir.path().join("a.txt")
+            })
+        );
+        app.external = None;
+        for _ in 0..2 {
+            app.handle_key(key(KeyCode::Char('j')));
+            app.handle_key(key(KeyCode::Char('e')));
+            assert_eq!(app.external, None);
+            assert!(
+                app.message
+                    .as_deref()
+                    .is_some_and(|m| m.ends_with("is not a file to edit."))
+            );
+        }
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.external, None);
     }
 
     #[test]
