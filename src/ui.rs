@@ -104,15 +104,21 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             path,
         } => {
             let typing = !path.is_empty();
-            let mut lines: Vec<Line> = if entries.is_empty() {
-                vec![Line::styled(
+            let mut lines = vec![Line::from(format!("Path: {path}▏")), Line::raw("")];
+            // The rows left under the path line; the entries scroll with the selection.
+            let rows = inner_rows(area).saturating_sub(2);
+            if entries.is_empty() {
+                lines.push(Line::styled(
                     "No recent working copies.",
                     Style::new().fg(Color::Gray),
-                )]
-            } else {
+                ));
+            }
+            lines.extend(
                 entries
                     .iter()
                     .enumerate()
+                    .skip(list_offset(*selected, rows))
+                    .take(usize::from(rows))
                     .map(|(i, entry)| {
                         let text = format!("  {}", entry.display());
                         if i == *selected && !typing {
@@ -120,11 +126,8 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                         } else {
                             Line::raw(text)
                         }
-                    })
-                    .collect()
-            };
-            lines.push(Line::raw(""));
-            lines.push(Line::from(format!("Path: {path}▏")));
+                    }),
+            );
             let block = Block::bordered()
                 .title(" Switch working copy ")
                 .border_style(Style::new().fg(Color::Green));
@@ -570,6 +573,50 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("[2] Files (all)"));
         assert!(screen.contains("│    same.txt"));
+    }
+
+    #[test]
+    fn the_switch_popup_keeps_the_path_line_and_the_selection_in_view() {
+        let mut app = app();
+        app.popup = Some(Popup::Switch {
+            entries: (0..20).map(|i| format!("/wc{i:02}").into()).collect(),
+            selected: 15,
+            path: String::new(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Switch working copy"));
+        assert!(screen.contains("Path: ▏"));
+        assert!(screen.contains("/wc15"));
+        assert!(!screen.contains("/wc07"));
+        app.popup = Some(Popup::Switch {
+            entries: Vec::new(),
+            selected: 0,
+            path: "/x".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("No recent working copies."));
+        assert!(screen.contains("Path: /x▏"));
+    }
+
+    #[test]
+    fn the_rename_and_ignore_popups_show_what_is_typed() {
+        let mut app = app();
+        app.popup = Some(Popup::Rename {
+            from: "a.txt".into(),
+            to: "b.txt".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Rename or move"));
+        assert!(screen.contains("From: a.txt"));
+        assert!(screen.contains("To:   b.txt▏"));
+        app.popup = Some(Popup::Ignore {
+            folder: "build".into(),
+            pattern: "*.log".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Add to the svn:ignore of build:"));
+        assert!(screen.contains("*.log▏"));
+        assert!(screen.contains("Enter: add to svn:ignore"));
     }
 
     #[test]

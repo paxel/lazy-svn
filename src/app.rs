@@ -351,6 +351,10 @@ impl App {
     /// Switches lazysvn to the working copy at `path`, which stays as it is when `path`
     /// is not one.
     pub fn switch_to(&mut self, path: std::path::PathBuf) {
+        if !path.is_dir() {
+            self.message = Some(format!("{} is not a folder.", path.display()));
+            return;
+        }
         let svn = self.svn.at(&path);
         if let Err(e) = svn.info() {
             self.message = Some(e.to_string());
@@ -2251,10 +2255,15 @@ pub(crate) mod tests {
             Some("Type the path of a working copy.")
         );
         assert!(app.popup.is_some());
-        app.handle_key(key(KeyCode::Char('/')));
+        for c in "/nonexistent/wc".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
         app.handle_key(key(KeyCode::Enter));
         assert_eq!(app.popup, None);
-        assert!(app.message.is_some());
+        assert_eq!(
+            app.message.as_deref(),
+            Some("/nonexistent/wc is not a folder.")
+        );
         assert_eq!(app.svn.dir(), std::path::Path::new("/nonexistent"));
     }
 
