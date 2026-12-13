@@ -147,6 +147,8 @@ pub enum Popup {
         url: String,
         message: String,
     },
+    /// The new repository root URL of a working copy whose server moved.
+    Relocate { from: String, to: String },
     /// Asks before a change: `y` runs it, any other key cancels.
     Confirm { question: String, action: Pending },
     /// Asks before `svn revert` throws local changes away.
@@ -733,6 +735,16 @@ impl App {
             url,
             message: String::new(),
         });
+    }
+
+    /// Opens the popup for the new repository root URL, filled in with the current one.
+    fn ask_relocate(&mut self) {
+        if let Some(root) = self.info.as_ref().map(|i| i.root.clone()) {
+            self.popup = Some(Popup::Relocate {
+                from: root.clone(),
+                to: root,
+            });
+        }
     }
 
     /// Shows the other tab of the Branches panel.
@@ -1502,6 +1514,18 @@ impl App {
                 }
                 Typed::Edited => self.popup = Some(Popup::DeleteBranch { name, url, message }),
             },
+            Popup::Relocate { from, mut to } => match type_into(&mut to, key) {
+                Typed::Esc => {}
+                Typed::Enter if to.trim() == from => {
+                    self.message = Some("The URL is unchanged.".to_string());
+                    self.popup = Some(Popup::Relocate { from, to });
+                }
+                Typed::Enter => {
+                    let result = self.svn.relocate(&from, to.trim());
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::Relocate { from, to }),
+            },
             Popup::Confirm { action, .. } => {
                 if key.code == KeyCode::Char('y') {
                     self.run_pending(action);
@@ -1884,6 +1908,7 @@ impl App {
             KeyCode::Char('u') => self.update(),
             KeyCode::Char('C') => self.cleanup(),
             KeyCode::Char('R') if self.focus == Panel::Log => self.read_log_again(),
+            KeyCode::Char('R') if self.focus == Panel::Info => self.ask_relocate(),
             KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
                 self.popup = Some(Popup::Commit {
@@ -2111,6 +2136,7 @@ impl App {
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
             Some(Popup::DeleteBranch { .. }) => return "Enter: delete the branch  Esc: cancel",
+            Some(Popup::Relocate { .. }) => return "Enter: relocate  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
             Some(Popup::Switch { .. }) => {
                 return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
@@ -2140,7 +2166,7 @@ impl App {
                 "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
             }
             Panel::Info => {
-                "Enter: switch working copy  u: update  C: cleanup  Tab/1-5: panel  r: reload  @: command log"
+                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
             }
             Panel::Branches => {
                 "[/]: branches/tags  j/k: select  Enter: log  Space: switch  n: new  d: delete"
@@ -3604,6 +3630,31 @@ pub(crate) mod tests {
         assert_eq!(
             app.message.as_deref(),
             Some("Tags cannot be deleted from lazysvn.")
+        );
+    }
+
+    #[test]
+    fn shift_r_on_the_working_copy_asks_for_the_new_root() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Info;
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Relocate {
+                from: "file:///nonexistent".into(),
+                to: "file:///nonexistent".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("The URL is unchanged."));
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.popup, None);
+        assert!(
+            app.command_lines()
+                .iter()
+                .any(|l| l.ends_with("relocate -- file:///nonexistent file:///nonexistent2"))
         );
     }
 

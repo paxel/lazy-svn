@@ -65,6 +65,13 @@ impl Fixture {
         }
     }
 
+    /// Moves the repository to `repo-moved` and returns its new root URL.
+    pub fn move_repository(&self) -> String {
+        let moved = self._dir.path().join("repo-moved");
+        std::fs::rename(self._dir.path().join("repo"), &moved).unwrap();
+        format!("file://{}", moved.display())
+    }
+
     pub fn write(&self, name: &str, content: &str) {
         std::fs::write(self.wc.join(name), content).unwrap();
     }

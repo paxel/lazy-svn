@@ -218,6 +218,17 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Red));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Relocate { from, to } => {
+            let lines = vec![
+                Line::from(format!("From: {from}")),
+                Line::raw(""),
+                Line::from(format!("To:   {to}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Relocate: the repository root moved ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Confirm { question, .. } => {
             let lines = vec![
                 Line::from(question.clone()),

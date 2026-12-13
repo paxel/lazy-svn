@@ -220,6 +220,11 @@ impl Svn {
         self.run(&["delete", "-m", message, "--", url])
     }
 
+    /// Points the working copy at a repository that moved from `from` to `to`.
+    pub fn relocate(&self, from: &str, to: &str) -> Result<String> {
+        self.run(&["relocate", "--", from, to])
+    }
+
     /// The folders directly under `url`, such as the branches of a project.
     pub fn list_folders(&self, url: &str) -> Result<Vec<String>> {
         Ok(crate::branches::folders(&self.run(&["list", "--", url])?))

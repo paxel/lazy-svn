@@ -458,3 +458,25 @@ fn d_deletes_a_branch_on_the_server() {
     read_branches(&mut app);
     assert!(app.branch_names().is_empty());
 }
+
+#[test]
+fn shift_r_relocates_a_working_copy_whose_repository_moved() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let old_root = f.url.trim_end_matches("/trunk").to_string();
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    let new_root = f.move_repository();
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('R'));
+    for _ in 0..old_root.len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    type_text(&mut app, &new_root);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(app.info.as_ref().unwrap().root, new_root);
+}
