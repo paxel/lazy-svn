@@ -108,7 +108,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, use_mouse: bool) -> io::Re
             let result = external::run(&external, &app.svn, &editor, &mut io::stdin().lock());
             *terminal = ratatui::init();
             mouse(use_mouse)?;
-            app.reload();
+            app.after_external();
             if let Err(e) = result {
                 app.message = Some(e.to_string());
             }

@@ -8,8 +8,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub use xml::{
-    ChangedPath, FileStatus, Info, Item, LogEntry, parse_info, parse_log, parse_status,
-    parse_status_all,
+    ChangedPath, FileStatus, Info, Item, LogEntry, Property, parse_info, parse_log,
+    parse_properties, parse_status, parse_status_all,
 };
 
 /// What went wrong when running `svn`.
@@ -292,6 +292,23 @@ impl Svn {
     /// Puts the unversioned folder `path` on the server as `url`, as one commit.
     pub fn import(&self, path: &str, url: &str, message: &str) -> Result<String> {
         self.run(&["import", "-m", message, "--", path, url])
+    }
+
+    /// The properties of `target`, a working-copy path or a URL.
+    pub fn properties(&self, target: &str) -> Result<Vec<Property>> {
+        xml::parse_properties(&self.run(&["proplist", "-v", "--xml", "--", target])?)
+    }
+
+    /// Sets property `name` of the working-copy `path` to `value`; it goes in with the
+    /// next commit.
+    pub fn set_property(&self, name: &str, value: &str, path: &str) -> Result<String> {
+        self.run(&["propset", "--", name, value, path])
+    }
+
+    /// Removes property `name` from the working-copy `path`; it goes in with the next
+    /// commit.
+    pub fn delete_property(&self, name: &str, path: &str) -> Result<String> {
+        self.run(&["propdel", "--", name, path])
     }
 
     /// The files and folders directly under `url`, folders ending with `/`.

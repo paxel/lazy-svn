@@ -188,6 +188,50 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Properties {
+            target,
+            local,
+            props,
+            selected,
+            new_name,
+        } => {
+            let mut lines: Vec<Line> = Vec::new();
+            if props.is_empty() {
+                lines.push(Line::styled("No properties.", Style::new().fg(Color::Gray)));
+            }
+            let rows = inner_rows(area).saturating_sub(2);
+            lines.extend(
+                props
+                    .iter()
+                    .enumerate()
+                    .skip(list_offset(*selected, rows))
+                    .take(usize::from(rows))
+                    .map(|(i, p)| {
+                        let mut values = p.value.lines();
+                        let first = values.next().unwrap_or_default();
+                        let more = if values.next().is_some() { " …" } else { "" };
+                        let text = format!("{} = {first}{more}", p.name);
+                        if i == *selected && new_name.is_none() {
+                            Line::styled(text, selection_style())
+                        } else {
+                            Line::raw(text)
+                        }
+                    }),
+            );
+            if let Some(name) = new_name {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(format!("New property: {name}▏")));
+            }
+            let title = if *local {
+                format!(" Properties of {target} ")
+            } else {
+                format!(" Properties of {target}, read-only ")
+            };
+            let block = Block::bordered()
+                .title(title)
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Ignore { folder, pattern } => {
             let lines = vec![
                 Line::from(format!("Add to the svn:ignore of {folder}:")),

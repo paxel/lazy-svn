@@ -871,3 +871,88 @@ fn shift_i_in_the_browser_imports_a_local_folder() {
     let names: Vec<&str> = app.browse.shown().iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["project"]);
 }
+
+/// Answers the editor the properties popup opened with `value`, as if typed there.
+fn edit_value(app: &mut App, value: &str) {
+    match app.external.take() {
+        Some(lazy_svn::app::External::Edit { path }) => std::fs::write(&path, value).unwrap(),
+        other => panic!("no editor: {other:?}"),
+    }
+    app.after_external();
+}
+
+fn property_names(app: &App) -> Vec<String> {
+    match &app.popup {
+        Some(lazy_svn::app::Popup::Properties { props, .. }) => {
+            props.iter().map(|p| p.name.clone()).collect()
+        }
+        other => panic!("no properties popup: {other:?}"),
+    }
+}
+
+#[test]
+fn p_adds_edits_and_deletes_properties_of_a_file() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char('p'));
+    assert!(property_names(&app).is_empty());
+    press(&mut app, KeyCode::Char('a'));
+    type_text(&mut app, "owner");
+    press(&mut app, KeyCode::Enter);
+    edit_value(&mut app, "me\n");
+    assert_eq!(app.message, None);
+    assert_eq!(property_names(&app), ["owner"]);
+    let svn = Svn::new(&f.wc);
+    let value = |svn: &Svn| svn.properties("a.txt").unwrap();
+    assert_eq!(value(&svn)[0].value, "me");
+    // The change waits for the next commit.
+    let a = app.files.iter().find(|f| f.path == "a.txt").unwrap();
+    assert_eq!(a.item, lazy_svn::svn::Item::Modified);
+
+    press(&mut app, KeyCode::Char('e'));
+    edit_value(&mut app, "you\n");
+    assert_eq!(value(&svn)[0].value, "you");
+
+    press(&mut app, KeyCode::Char('d'));
+    assert_eq!(app.message, None);
+    assert!(property_names(&app).is_empty());
+    assert!(value(&svn).is_empty());
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.popup, None);
+}
+
+#[test]
+fn the_browser_shows_properties_read_only() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.svn(&["propset", "-q", "svn:ignore", "*.o", "."]);
+    f.svn(&["commit", "-q", "-m", "Ignore objects"]);
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('['));
+    press(&mut app, KeyCode::Char('p'));
+    assert_eq!(property_names(&app), ["svn:ignore"]);
+    press(&mut app, KeyCode::Char('e'));
+    assert_eq!(
+        app.message,
+        Some("Properties on the server are read-only here.".into())
+    );
+    assert_eq!(app.external, None);
+    assert_eq!(property_names(&app), ["svn:ignore"]);
+}

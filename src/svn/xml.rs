@@ -58,6 +58,13 @@ pub struct Info {
     pub revision: u64,
 }
 
+/// One property of a file or folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Property {
+    pub name: String,
+    pub value: String,
+}
+
 /// One path a revision changed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChangedPath {
@@ -189,9 +196,49 @@ pub fn parse_log(text: &str) -> Result<Vec<LogEntry>> {
         .collect()
 }
 
+/// Reads `svn proplist -v --xml` of one target.
+pub fn parse_properties(text: &str) -> Result<Vec<Property>> {
+    let doc = document(text)?;
+    Ok(doc
+        .descendants()
+        .filter(|n| n.has_tag_name("property"))
+        .map(|p| Property {
+            name: p.attribute("name").unwrap_or_default().to_string(),
+            value: p.text().unwrap_or_default().to_string(),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn properties_keep_their_names_and_values() {
+        let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<properties>
+<target path="src">
+<property name="svn:ignore">*.o
+build
+</property>
+<property name="owner">me &amp; you</property>
+</target>
+</properties>"#;
+        assert_eq!(
+            parse_properties(text).unwrap(),
+            [
+                Property {
+                    name: "svn:ignore".into(),
+                    value: "*.o\nbuild\n".into()
+                },
+                Property {
+                    name: "owner".into(),
+                    value: "me & you".into()
+                },
+            ]
+        );
+        assert_eq!(parse_properties("<properties/>").unwrap(), []);
+    }
 
     #[test]
     fn status_lists_changed_and_unversioned_files() {

@@ -12,7 +12,7 @@ use ratatui::layout::{Position, Rect};
 use crate::branches::BranchTab;
 use crate::cache::LogStore;
 use crate::recent::{self, Recent};
-use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Svn, SvnError};
+use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Property, Svn, SvnError};
 use crate::ui::Areas;
 
 /// How many log entries one `svn log` call reads.
@@ -192,12 +192,44 @@ pub enum Popup {
         /// The log message takes the keys, not the path.
         on_message: bool,
     },
+    /// The properties of a file or folder: of the working copy, which can be changed, or
+    /// on the server, read-only.
+    Properties {
+        /// A working-copy path, or a URL on the server.
+        target: String,
+        /// `target` is in the working copy: the properties can be changed.
+        local: bool,
+        props: Vec<Property>,
+        selected: usize,
+        /// The name of a new property being typed.
+        new_name: Option<String>,
+    },
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
         entries: Vec<std::path::PathBuf>,
         selected: usize,
         path: String,
     },
+}
+
+/// A property value being edited in the editor; it is set when the editor exits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyEdit {
+    pub path: String,
+    pub name: String,
+    /// The file the editor has open, holding the value.
+    pub file: std::path::PathBuf,
+    /// The value before the edit.
+    pub before: String,
+}
+
+/// The value the editor left in a property's file: the editor's final newline is dropped
+/// when the value had none before.
+pub fn edited_value(before: &str, after: &str) -> String {
+    match after.strip_suffix('\n') {
+        Some(stripped) if !before.ends_with('\n') => stripped.to_string(),
+        _ => after.to_string(),
+    }
 }
 
 /// A program that needs the terminal for itself; the UI is left while it runs.
@@ -328,6 +360,8 @@ pub struct App {
     pub popup: Option<Popup>,
     /// A program to run outside the UI, taken by the main loop.
     pub external: Option<External>,
+    /// The property whose value the editor has open.
+    pub property_edit: Option<PropertyEdit>,
     pub log: Vec<LogEntry>,
     pub log_selected: usize,
     /// Text the Files list is filtered by, ignoring case; empty shows every file.
@@ -406,6 +440,7 @@ impl App {
             marks: BTreeSet::new(),
             popup: None,
             external: None,
+            property_edit: None,
             log: Vec::new(),
             log_selected: 0,
             files_filter: String::new(),
@@ -761,6 +796,186 @@ impl App {
             path,
             message,
             on_message,
+        });
+    }
+
+    /// `p`: the properties of the selected file or folder; in the browser, of the selected
+    /// entry on the server, read-only.
+    fn ask_properties(&mut self) {
+        match self.focus {
+            Panel::Files => {
+                if let Some(path) = self.selected_file().map(|f| f.path.clone()) {
+                    self.open_properties(path, true, 0);
+                }
+            }
+            Panel::Branches if self.browsing => {
+                if let Some((url, _)) = self.selected_browse_entry() {
+                    let target = crate::browse::pinned(&url, self.browse.revision);
+                    self.open_properties(target, false, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads the properties of `target` and shows them, `selected` selected.
+    fn open_properties(&mut self, target: String, local: bool, selected: usize) {
+        match self.svn.properties(&target) {
+            Ok(props) => {
+                let selected = selected.min(props.len().saturating_sub(1));
+                self.popup = Some(Popup::Properties {
+                    target,
+                    local,
+                    props,
+                    selected,
+                    new_name: None,
+                });
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
+    /// Opens the value of property `name` of `path` in the editor.
+    fn edit_property(&mut self, path: String, name: String, before: String) {
+        let safe: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let file = std::env::temp_dir().join(format!("lazysvn-{}-{safe}.txt", std::process::id()));
+        if let Err(e) = std::fs::write(&file, &before) {
+            self.message = Some(format!("cannot write {}: {e}", file.display()));
+            return;
+        }
+        self.external = Some(External::Edit { path: file.clone() });
+        self.property_edit = Some(PropertyEdit {
+            path,
+            name,
+            file,
+            before,
+        });
+    }
+
+    /// After a program outside the UI: sets the property value the editor changed, reads
+    /// the working copy again, and shows the properties again.
+    pub fn after_external(&mut self) {
+        let Some(edit) = self.property_edit.take() else {
+            return self.reload();
+        };
+        let after = std::fs::read_to_string(&edit.file);
+        // The file was only a place for the editor; it is not needed any more.
+        let _ = std::fs::remove_file(&edit.file);
+        let result = match after {
+            Ok(after) => {
+                let value = edited_value(&edit.before, &after);
+                if value == edit.before {
+                    Ok(String::new())
+                } else {
+                    self.svn
+                        .set_property(&edit.name, &value, &edit.path)
+                        .map_err(|e| e.to_string())
+                }
+            }
+            Err(e) => Err(format!("cannot read {}: {e}", edit.file.display())),
+        };
+        self.reload();
+        let error = result.err();
+        self.open_properties(edit.path, true, 0);
+        if let Some(Popup::Properties {
+            props, selected, ..
+        }) = &mut self.popup
+        {
+            *selected = props
+                .iter()
+                .position(|p| p.name == edit.name)
+                .unwrap_or_default();
+        }
+        if error.is_some() {
+            self.message = error;
+        }
+    }
+
+    fn handle_properties_key(
+        &mut self,
+        target: String,
+        local: bool,
+        props: Vec<Property>,
+        mut selected: usize,
+        new_name: Option<String>,
+        key: KeyEvent,
+    ) {
+        if let Some(mut name) = new_name {
+            let reopen = |name| Popup::Properties {
+                target: target.clone(),
+                local,
+                props: props.clone(),
+                selected,
+                new_name: name,
+            };
+            match type_into(&mut name, key) {
+                Typed::Esc => self.popup = Some(reopen(None)),
+                Typed::Enter if name.trim().is_empty() || name.contains(char::is_whitespace) => {
+                    self.message = Some("Type a property name without spaces.".into());
+                    self.popup = Some(reopen(Some(name)));
+                }
+                Typed::Enter => {
+                    let before = props
+                        .iter()
+                        .find(|p| p.name == name.trim())
+                        .map(|p| p.value.clone())
+                        .unwrap_or_default();
+                    self.edit_property(target, name.trim().to_string(), before);
+                }
+                Typed::Edited => self.popup = Some(reopen(Some(name))),
+            }
+            return;
+        }
+        let changes = matches!(key.code, KeyCode::Char('a' | 'e' | 'd') | KeyCode::Enter);
+        if changes && !local {
+            self.message = Some("Properties on the server are read-only here.".into());
+        } else {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    selected = selected
+                        .saturating_add(1)
+                        .min(props.len().saturating_sub(1))
+                }
+                KeyCode::Char('k') | KeyCode::Up => selected = selected.saturating_sub(1),
+                KeyCode::Char('a') => {
+                    self.popup = Some(Popup::Properties {
+                        target,
+                        local,
+                        props,
+                        selected,
+                        new_name: Some(String::new()),
+                    });
+                    return;
+                }
+                KeyCode::Char('e') | KeyCode::Enter => {
+                    if let Some(p) = props.get(selected) {
+                        return self.edit_property(target, p.name.clone(), p.value.clone());
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(p) = props.get(selected) {
+                        let result = self.svn.delete_property(&p.name, &target);
+                        self.reload();
+                        self.open_properties(target, local, selected);
+                        if let Err(e) = result {
+                            self.message = Some(e.to_string());
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.popup = Some(Popup::Properties {
+            target,
+            local,
+            props,
+            selected,
+            new_name: None,
         });
     }
 
@@ -1130,6 +1345,7 @@ impl App {
             KeyCode::Char('v') => self.browse_at_log_revision(),
             KeyCode::Char('o') => self.ask_checkout(),
             KeyCode::Char('I') => self.ask_import(),
+            KeyCode::Char('p') => self.ask_properties(),
             KeyCode::Char(' ' | 'M' | 'n' | 'd') => {}
             _ => return false,
         }
@@ -1921,6 +2137,13 @@ impl App {
                 message,
                 on_message,
             } => self.handle_import_key(into, path, message, on_message, key),
+            Popup::Properties {
+                target,
+                local,
+                props,
+                selected,
+                new_name,
+            } => self.handle_properties_key(target, local, props, selected, new_name, key),
             Popup::Ignore {
                 folder,
                 mut pattern,
@@ -2438,6 +2661,7 @@ impl App {
             KeyCode::Char('A') => self.toggle_all_files(),
             KeyCode::Char('m') => self.ask_rename(),
             KeyCode::Char('i') => self.ask_ignore(),
+            KeyCode::Char('p') => self.ask_properties(),
             KeyCode::Char('L') => self.open_history(),
             KeyCode::Char('b') => self.blame(),
             KeyCode::Char('W') => self.mark_base(),
@@ -2683,6 +2907,15 @@ impl App {
             Some(Popup::Switch { .. }) => {
                 return "Up/Down: select  type a path  Enter: switch  Tab: check out a URL  Esc: cancel";
             }
+            Some(Popup::Properties {
+                local: true,
+                new_name: Some(_),
+                ..
+            }) => return "type the property name  Enter: edit its value  Esc: back",
+            Some(Popup::Properties { local: true, .. }) => {
+                return "j/k: select  e/Enter: edit in $EDITOR  a: add  d: delete  Esc: close";
+            }
+            Some(Popup::Properties { .. }) => return "j/k: select  Esc: close (read-only)",
             Some(Popup::Import { .. }) => {
                 return "Tab: folder or log message  Enter: import  Esc: cancel";
             }
@@ -2705,7 +2938,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
@@ -2720,7 +2953,7 @@ impl App {
                 "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
             }
             Panel::Branches if self.browsing => {
-                "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out  I: import"
+                "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out  I: import  p: properties"
             }
             Panel::Branches => {
                 "[/]: tabs  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
@@ -2794,6 +3027,14 @@ pub(crate) mod tests {
             import_url("file:///r/trunk/", "/home/me/project"),
             "file:///r/trunk/project"
         );
+    }
+
+    #[test]
+    fn the_editors_final_newline_is_dropped_only_when_the_value_had_none() {
+        assert_eq!(edited_value("native", "native\n"), "native");
+        assert_eq!(edited_value("", "me\n"), "me");
+        assert_eq!(edited_value("*.o\n", "*.o\nbuild\n"), "*.o\nbuild\n");
+        assert_eq!(edited_value("a", "a\n\n"), "a\n");
     }
 
     #[test]
