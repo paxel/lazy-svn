@@ -170,6 +170,24 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Import {
+            into,
+            path,
+            message,
+            on_message,
+        } => {
+            let cursor = |on: bool| if *on_message == on { "▏" } else { "" };
+            let lines = vec![
+                Line::from(format!("Folder:  {path}{}", cursor(false))),
+                Line::from(format!("Message: {message}{}", cursor(true))),
+                Line::raw(""),
+                Line::from(format!("To:      {}", crate::app::import_url(into, path))),
+            ];
+            let block = Block::bordered()
+                .title(" Import a local folder ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Ignore { folder, pattern } => {
             let lines = vec![
                 Line::from(format!("Add to the svn:ignore of {folder}:")),

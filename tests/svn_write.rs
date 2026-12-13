@@ -828,3 +828,46 @@ fn the_checkout_popup_exports_and_the_switch_popup_opens_it() {
     assert!(!exported.join(".svn").exists());
     assert_eq!(app.svn.dir(), f.wc.as_path());
 }
+
+#[test]
+fn shift_i_in_the_browser_imports_a_local_folder() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let local = tempfile::tempdir().unwrap();
+    let project = local.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("README"), "hello\n").unwrap();
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('['));
+    press(&mut app, KeyCode::Char('I'));
+    match &app.popup {
+        Some(lazy_svn::app::Popup::Import { into, .. }) => assert_eq!(into, &f.url),
+        other => panic!("no import popup: {other:?}"),
+    }
+    app.popup = Some(lazy_svn::app::Popup::Import {
+        into: f.url.clone(),
+        path: project.display().to_string(),
+        message: String::new(),
+        on_message: false,
+    });
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, Some("Type a log message first.".into()));
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "Import project");
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(app.message, None);
+    assert_eq!(app.popup, None);
+    let listing = Svn::new(&f.wc).list(&format!("{}/project", f.url)).unwrap();
+    assert_eq!(listing, "README\n");
+    // The browser shows the new folder.
+    press(&mut app, KeyCode::Enter);
+    let names: Vec<&str> = app.browse.shown().iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["project"]);
+}

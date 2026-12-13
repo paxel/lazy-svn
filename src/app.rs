@@ -183,6 +183,15 @@ pub enum Popup {
         /// Only write the files: `svn export`.
         export: bool,
     },
+    /// A local folder to import into the server folder `into`, as a new folder named
+    /// like the local one.
+    Import {
+        into: String,
+        path: String,
+        message: String,
+        /// The log message takes the keys, not the path.
+        on_message: bool,
+    },
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
         entries: Vec<std::path::PathBuf>,
@@ -213,6 +222,19 @@ pub fn editor_command(editor: Option<String>, visual: Option<String>) -> Vec<Str
     } else {
         words
     }
+}
+
+/// The name of the folder an import of the local folder `path` makes: the local one's.
+pub fn import_name(path: &str) -> String {
+    std::path::Path::new(path.trim().trim_end_matches(['/', '\\']))
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The URL an import of the local folder `path` into the server folder `into` makes.
+pub fn import_url(into: &str, path: &str) -> String {
+    format!("{}/{}", into.trim_end_matches('/'), import_name(path))
 }
 
 /// What a key did to a one-line text being typed.
@@ -675,6 +697,73 @@ impl App {
         });
     }
 
+    /// `I` in the browser: asks for a local folder and a log message to import into the
+    /// selected folder, or into the folder shown when no folder is selected.
+    fn ask_import(&mut self) {
+        let Some(root) = self.info.as_ref().map(|i| i.root.clone()) else {
+            return;
+        };
+        let into = match self.selected_browse_entry() {
+            Some((url, entry)) if entry.folder => url,
+            _ => crate::browse::url(&root, &self.browse.path),
+        };
+        self.popup = Some(Popup::Import {
+            into,
+            path: format!(
+                "{}{}",
+                self.checkout_base().display(),
+                std::path::MAIN_SEPARATOR
+            ),
+            message: String::new(),
+            on_message: false,
+        });
+    }
+
+    /// Imports the local folder `path` into `into`, as a folder named like `path`.
+    fn import(&mut self, into: &str, path: &str, message: &str) {
+        let local = self.checkout_base().join(path);
+        if !local.is_dir() {
+            self.message = Some(format!("{} is not a folder.", local.display()));
+            return;
+        }
+        let url = import_url(into, path);
+        let result = self.svn.import(&local.display().to_string(), &url, message);
+        self.after_change(result);
+    }
+
+    fn handle_import_key(
+        &mut self,
+        into: String,
+        mut path: String,
+        mut message: String,
+        mut on_message: bool,
+        key: KeyEvent,
+    ) {
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Tab => on_message = !on_message,
+            KeyCode::Enter if import_name(&path).is_empty() => {
+                self.message = Some("Type the local folder first.".into());
+            }
+            KeyCode::Enter if message.trim().is_empty() => {
+                self.message = Some("Type a log message first.".into());
+            }
+            KeyCode::Enter => return self.import(&into, path.trim(), &message),
+            _ if on_message => {
+                type_into(&mut message, key);
+            }
+            _ => {
+                type_into(&mut path, key);
+            }
+        }
+        self.popup = Some(Popup::Import {
+            into,
+            path,
+            message,
+            on_message,
+        });
+    }
+
     /// Hides or shows the command log; a hidden log gives the focus back to the files.
     fn toggle_commands(&mut self) {
         self.show_commands = !self.show_commands;
@@ -1040,6 +1129,7 @@ impl App {
             KeyCode::Backspace | KeyCode::Char('h') => self.browse_up(),
             KeyCode::Char('v') => self.browse_at_log_revision(),
             KeyCode::Char('o') => self.ask_checkout(),
+            KeyCode::Char('I') => self.ask_import(),
             KeyCode::Char(' ' | 'M' | 'n' | 'd') => {}
             _ => return false,
         }
@@ -1825,6 +1915,12 @@ impl App {
                 field,
                 export,
             } => self.handle_checkout_key(url, target, field, export, key),
+            Popup::Import {
+                into,
+                path,
+                message,
+                on_message,
+            } => self.handle_import_key(into, path, message, on_message, key),
             Popup::Ignore {
                 folder,
                 mut pattern,
@@ -2587,6 +2683,9 @@ impl App {
             Some(Popup::Switch { .. }) => {
                 return "Up/Down: select  type a path  Enter: switch  Tab: check out a URL  Esc: cancel";
             }
+            Some(Popup::Import { .. }) => {
+                return "Tab: folder or log message  Enter: import  Esc: cancel";
+            }
             Some(Popup::Checkout { .. }) => {
                 return "Tab: next line  Space: checkout or export  Enter: run  Esc: cancel";
             }
@@ -2621,7 +2720,7 @@ impl App {
                 "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
             }
             Panel::Branches if self.browsing => {
-                "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out"
+                "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out  I: import"
             }
             Panel::Branches => {
                 "[/]: tabs  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
@@ -2684,6 +2783,17 @@ pub(crate) mod tests {
         assert!(app.browsing);
         app.handle_key(key(KeyCode::Char('[')));
         assert_eq!((app.browsing, app.branch_tab), (false, BranchTab::Tags));
+    }
+
+    #[test]
+    fn an_import_makes_a_folder_named_like_the_local_one() {
+        assert_eq!(import_name("/home/me/project/"), "project");
+        assert_eq!(import_name(" project "), "project");
+        assert_eq!(import_name("/"), "");
+        assert_eq!(
+            import_url("file:///r/trunk/", "/home/me/project"),
+            "file:///r/trunk/project"
+        );
     }
 
     #[test]

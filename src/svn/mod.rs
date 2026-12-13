@@ -289,6 +289,11 @@ impl Svn {
         self.run(&["export", "--", url, target])
     }
 
+    /// Puts the unversioned folder `path` on the server as `url`, as one commit.
+    pub fn import(&self, path: &str, url: &str, message: &str) -> Result<String> {
+        self.run(&["import", "-m", message, "--", path, url])
+    }
+
     /// The files and folders directly under `url`, folders ending with `/`.
     pub fn list(&self, url: &str) -> Result<String> {
         self.run(&["list", "--", url])
