@@ -201,6 +201,7 @@ impl Keymap {
     pub fn from_table(table: &BTreeMap<String, String>) -> (Keymap, Vec<String>) {
         let mut keymap = Keymap::default();
         let mut warnings = Vec::new();
+        let mut bound: Vec<&'static str> = Vec::new();
         for (action, text) in table {
             let Some(name) = ACTIONS.iter().map(|(n, _)| *n).find(|n| n == action) else {
                 warnings.push(format!("keys.{action}: no such action"));
@@ -210,14 +211,27 @@ impl Keymap {
                 warnings.push(format!("keys.{action}: unknown key {text:?}"));
                 continue;
             };
-            if let Some(other) = keymap.action(key).filter(|other| *other != name) {
-                warnings.push(format!(
-                    "keys.{action}: {} is already the key of {other}; the default stays",
-                    key.label()
-                ));
-                continue;
-            }
             keymap.keys.insert(name, key);
+            bound.push(name);
+        }
+        // Clashes are looked for once every entry is in, so two keys can be swapped. A
+        // clashing entry goes back to its default, which may clash in turn.
+        while let Some((name, other)) = bound.iter().find_map(|name| {
+            let key = keymap.key(name)?;
+            keymap
+                .keys
+                .iter()
+                .find(|(other, k)| *other != name && **k == key)
+                .map(|(other, _)| (*name, *other))
+        }) {
+            let label = keymap.key(name).map(Key::label).unwrap_or_default();
+            warnings.push(format!(
+                "keys.{name}: {label} is also the key of {other}; the default stays"
+            ));
+            if let Some(default) = default_key(name) {
+                keymap.keys.insert(name, default);
+            }
+            bound.retain(|b| *b != name);
         }
         (keymap, warnings)
     }
@@ -337,6 +351,17 @@ mod tests {
     }
 
     #[test]
+    fn two_keys_can_be_swapped() {
+        let (keymap, warnings) = Keymap::from_table(&table(&[("commit", "x"), ("revert", "c")]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(keymap.key("commit").map(Key::label).as_deref(), Some("x"));
+        assert_eq!(keymap.key("revert").map(Key::label).as_deref(), Some("c"));
+        let (keymap, warnings) = Keymap::from_table(&table(&[("add", "x"), ("revert", "X")]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(keymap.key("add").map(Key::label).as_deref(), Some("x"));
+    }
+
+    #[test]
     fn bad_entries_keep_the_default_with_a_warning() {
         let (keymap, warnings) = Keymap::from_table(&table(&[
             ("commit", "x"),
@@ -347,9 +372,9 @@ mod tests {
         assert_eq!(
             warnings,
             [
-                "keys.commit: x is already the key of revert; the default stays",
                 "keys.fly: no such action",
                 "keys.quit: unknown key \"hyper-q\"",
+                "keys.commit: x is also the key of revert; the default stays",
             ]
         );
         assert_eq!(keymap.key("commit").map(Key::label).as_deref(), Some("c"));

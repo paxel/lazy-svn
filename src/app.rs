@@ -3571,6 +3571,10 @@ impl App {
 
     /// The keys of the focused panel with the keys in effect, for the status line.
     pub fn key_hints(&self) -> String {
+        // Popups and filters take their keys as they are.
+        if self.popup.is_some() || self.filtering {
+            return self.key_help().to_string();
+        }
         self.keymap.hints(self.key_help())
     }
 
@@ -4923,7 +4927,7 @@ pub(crate) mod tests {
         app.load_config();
         assert_eq!(
             app.config_warnings,
-            ["keys.quit: x is already the key of revert; the default stays"]
+            ["keys.quit: x is also the key of revert; the default stays"]
         );
         std::fs::write(
             config.path().join("config.toml"),
@@ -4939,6 +4943,12 @@ pub(crate) mod tests {
         assert!(matches!(app.popup, Some(Popup::Commit { .. })));
         app.handle_key(key(KeyCode::Esc));
         assert!(app.key_hints().contains("Ctrl-k: commit"));
+        app.popup = Some(Popup::Commit {
+            message: String::new(),
+            changelist: None,
+        });
+        assert!(app.key_hints().starts_with("Enter: commit"));
+        app.popup = None;
         app.handle_key(key(KeyCode::Char('?')));
         assert_eq!(app.popup, Some(Popup::Help));
         app.handle_key(key(KeyCode::Char('q')));
