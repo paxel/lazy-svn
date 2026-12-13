@@ -45,6 +45,17 @@ pub struct RevisionPaths {
     pub selected: usize,
 }
 
+/// One file's history, which the Log shows instead of the working copy's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogTarget {
+    /// What `svn log` is asked for: a working-copy path, or a URL with a peg revision.
+    pub arg: String,
+    /// The file in the working copy, when it is in it.
+    pub wc_path: Option<String>,
+    /// The name in the panel title.
+    pub label: String,
+}
+
 /// The panels of the left column, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
@@ -209,6 +220,10 @@ pub struct App {
     log_loading: Option<(LogRead, Receiver<LogPage>)>,
     /// The revision whose changed paths the Log shows instead of the revisions.
     pub log_paths: Option<RevisionPaths>,
+    /// The file whose history the Log shows; `None` shows the working copy's.
+    pub log_target: Option<LogTarget>,
+    /// The working copy's log while a file's history stands in for it.
+    saved_history: Option<SavedLog>,
     /// Where the log is kept between starts; `None` keeps nothing.
     pub cache_dir: Option<std::path::PathBuf>,
     /// Where the recent working copies are kept; `None` keeps nothing.
@@ -258,6 +273,8 @@ impl App {
             saved_log: None,
             log_loading: None,
             log_paths: None,
+            log_target: None,
+            saved_history: None,
             cache_dir: None,
             state_dir: None,
             log_store: None,
@@ -447,6 +464,8 @@ impl App {
         self.log_search = None;
         self.saved_log = None;
         self.log_paths = None;
+        self.log_target = None;
+        self.saved_history = None;
         self.log_store = self.open_log_store();
         self.load_stored_log();
         self.show_selected();
@@ -508,6 +527,10 @@ impl App {
 
     /// Adds revisions read from the server to the stored log.
     fn store_log(&mut self, entries: &[LogEntry]) {
+        // A file's history is read again each time; only the working copy's is kept.
+        if self.log_target.is_some() {
+            return;
+        }
         if let Some(store) = &self.log_store
             && let Err(e) = store.append(entries)
         {
@@ -530,8 +553,16 @@ impl App {
         self.read_log(LogRead::Older);
     }
 
+    /// What the Log reads: the open file's history, or the working copy's URL.
+    fn log_url(&self) -> Option<String> {
+        match &self.log_target {
+            Some(target) => Some(target.arg.clone()),
+            None => self.info.as_ref().map(|i| i.url.clone()),
+        }
+    }
+
     fn read_log(&mut self, read: LogRead) {
-        let Some(url) = self.info.as_ref().map(|i| i.url.clone()) else {
+        let Some(url) = self.log_url() else {
             return;
         };
         let below = self.log.last().map(|e| e.revision);
@@ -730,6 +761,86 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// The working-copy path of `repo_path` (`/trunk/a.txt`), when the working copy
+    /// holds it.
+    fn wc_path_of(&self, repo_path: &str) -> Option<String> {
+        let base = self.info.as_ref()?.relative_url.strip_prefix('^')?;
+        let base = base.trim_end_matches('/');
+        if repo_path == base {
+            return Some(".".to_string());
+        }
+        repo_path
+            .strip_prefix(base)?
+            .strip_prefix('/')
+            .map(str::to_string)
+    }
+
+    /// The history to open for the selection: the selected file, or the selected
+    /// changed path of an open revision.
+    fn history_target(&self) -> Option<LogTarget> {
+        match self.focus {
+            Panel::Files => self.selected_file().map(|f| LogTarget {
+                arg: f.path.clone(),
+                wc_path: Some(f.path.clone()),
+                label: f.path.clone(),
+            }),
+            Panel::Log => self.selected_change().map(|(_, path, url)| LogTarget {
+                arg: url,
+                wc_path: self.wc_path_of(&path.path),
+                label: path.path,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Shows the history of the selected file in the Log, in place of the working copy's.
+    fn open_history(&mut self) {
+        let Some(target) = self.history_target() else {
+            return;
+        };
+        self.end_search();
+        self.log_filter.clear();
+        self.log_paths = None;
+        if self.log_target.is_none() {
+            self.saved_history = Some(SavedLog {
+                log: std::mem::take(&mut self.log),
+                selected: self.log_selected,
+                done: self.log_done,
+            });
+        }
+        self.log_target = Some(target);
+        self.log.clear();
+        self.log_selected = 0;
+        self.log_done = false;
+        self.log_loading = None;
+        self.focus = Panel::Log;
+        self.main_focused = false;
+        self.load_log_page();
+        self.show_selected();
+    }
+
+    /// Shows the working copy's log again. Returns whether a file's history was open.
+    fn end_history(&mut self) -> bool {
+        if self.log_target.take().is_none() {
+            return false;
+        }
+        self.end_search();
+        self.log_filter.clear();
+        self.log_paths = None;
+        self.log_loading = None;
+        if let Some(saved) = self.saved_history.take() {
+            self.log = saved.log;
+            self.log_selected = saved.selected;
+            self.log_done = saved.done;
+        }
+        // A page still being read when the history opened was dropped: read it again.
+        if self.log.is_empty() {
+            self.load_log_page();
+        }
+        self.show_selected();
+        true
     }
 
     /// Opens the changed paths of the selected revision in the Log.
@@ -1167,6 +1278,7 @@ impl App {
             KeyCode::Char('A') => self.toggle_all_files(),
             KeyCode::Char('m') => self.ask_rename(),
             KeyCode::Char('i') => self.ask_ignore(),
+            KeyCode::Char('L') => self.open_history(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
@@ -1201,8 +1313,13 @@ impl App {
         if filtered {
             return self.set_filter(String::new());
         }
-        if self.focus == Panel::Log && self.log_paths.take().is_some() {
+        if self.focus != Panel::Log {
+            return;
+        }
+        if self.log_paths.take().is_some() {
             self.show_selected();
+        } else {
+            self.end_history();
         }
     }
 
@@ -1405,10 +1522,10 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  L: history  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
-                "j/k: select  Enter/l: scroll the diff  Esc: back to the revisions  q: quit"
+                "j/k: select  Enter/l: scroll the diff  L: history  Esc: back to the revisions"
             }
             Panel::Log => {
                 "j/k: select  Enter: changed files  l: details  /: filter  R: read the log again  u: update"
@@ -2530,6 +2647,71 @@ pub(crate) mod tests {
         );
         app.handle_key(key(KeyCode::Char('l')));
         assert!(app.main_focused);
+    }
+
+    #[test]
+    fn shift_l_opens_a_files_history_and_esc_brings_the_log_back() {
+        let mut app = app();
+        app.info = Some(trunk());
+        files(&mut app);
+        app.add_log_page(Ok(vec![entry(5), entry(4)]));
+        app.log_selected = 1;
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('L')));
+        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(
+            app.log_target,
+            Some(LogTarget {
+                arg: "b".into(),
+                wc_path: Some("b".into()),
+                label: "b".into()
+            })
+        );
+        assert!(app.log.is_empty());
+        app.add_log_result(LogRead::Older, Ok(vec![entry(3)]));
+        assert_eq!(revisions(&app.log), [3]);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.log_target, None);
+        assert_eq!(revisions(&app.log), [5, 4]);
+        assert_eq!(app.log_selected, 1);
+    }
+
+    #[test]
+    fn a_changed_path_opens_its_history_pinned_to_the_revision() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(5)]));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('L')));
+        assert_eq!(
+            app.log_target,
+            Some(LogTarget {
+                arg: "file:///nonexistent/trunk/a.txt@5".into(),
+                wc_path: Some("a.txt".into()),
+                label: "/trunk/a.txt".into()
+            })
+        );
+        assert_eq!(app.log_paths, None);
+        assert_eq!(app.wc_path_of("/trunk"), Some(".".into()));
+        assert_eq!(app.wc_path_of("/branches/x/a.txt"), None);
+        assert_eq!(app.wc_path_of("/trunkish/a.txt"), None);
+    }
+
+    #[test]
+    fn a_files_history_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.info = Some(trunk());
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.log_store = app.open_log_store();
+        app.log_target = Some(LogTarget {
+            arg: "a.txt".into(),
+            wc_path: Some("a.txt".into()),
+            label: "a.txt".into(),
+        });
+        app.add_log_page(Ok(vec![entry(2)]));
+        assert!(app.log_store.as_ref().unwrap().read().unwrap().is_empty());
     }
 
     #[test]

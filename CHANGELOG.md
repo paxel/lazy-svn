@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - Enter on a revision in the Log lists the paths it changed, and the main pane shows the diff of the selected path in that revision; Esc goes back to the revisions ([lsvn-1029](https://github.com/paxel/lazy-svn/issues/32)).
+- `L` on a file in the Files panel, or on a path of an open revision, shows that file's history in the Log panel; Esc goes back to the full log ([lsvn-1030](https://github.com/paxel/lazy-svn/issues/33)).
 
 ### Changed
 - In the Log, Enter opens the revision's changed paths instead of focusing the main pane; `l` still focuses it ([lsvn-1029](https://github.com/paxel/lazy-svn/issues/32)).

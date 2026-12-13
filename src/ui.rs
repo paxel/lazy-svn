@@ -201,11 +201,18 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
     };
     let typing = app.filtering && app.focus == panel;
     let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
-    let name = match (panel, &app.log_paths) {
-        (Panel::Files, _) if app.all_files => "Files (all)".to_string(),
-        (Panel::Log, Some(open)) => format!("Log r{}", open.revision),
+    let mut name = match (panel, &app.all_files) {
+        (Panel::Files, true) => "Files (all)".to_string(),
         _ => panel.title().to_string(),
     };
+    if panel == Panel::Log {
+        if let Some(target) = &app.log_target {
+            name.push_str(&format!(" of {}", target.label));
+        }
+        if let Some(open) = &app.log_paths {
+            name.push_str(&format!(" r{}", open.revision));
+        }
+    }
     let title = match (filter.is_empty(), typing) {
         _ if search.is_some() && !typing => format!(" [{number}] {name} search: {filter} "),
         (_, true) => format!(" [{number}] {name} /{filter}▏ "),

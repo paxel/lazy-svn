@@ -249,3 +249,37 @@ fn a_revisions_changed_path_shows_its_own_diff() {
     assert_eq!(app.message, None);
     assert!(app.main.contains(&"-bee".to_string()));
 }
+
+#[test]
+fn a_files_history_lists_only_its_revisions() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let f = Fixture::new();
+    f.write("a.txt", "1\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("b.txt", "1\n");
+    f.svn(&["add", "-q", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add b"]);
+    f.write("a.txt", "2\n");
+    f.svn(&["commit", "-q", "-m", "Change a"]);
+    f.svn(&["update", "-q"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    app.handle_key(KeyEvent::from(KeyCode::Char('A')));
+    app.file_selected = app.files.iter().position(|f| f.path == "a.txt").unwrap();
+    app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+    while app.log_is_loading() {
+        app.tick();
+    }
+    let messages: Vec<&str> = app.log.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(messages, ["Change a", "Add a"]);
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    while app.log_is_loading() {
+        app.tick();
+    }
+    assert_eq!(app.log.len(), 4);
+}
