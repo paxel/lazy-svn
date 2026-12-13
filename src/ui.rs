@@ -1079,6 +1079,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_import_popup_names_the_folder_it_makes() {
+        let mut app = app();
+        app.popup = Some(Popup::Import {
+            into: "file:///r/trunk".into(),
+            path: "/home/me/project/".into(),
+            message: "Import".into(),
+            on_message: true,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Import a local folder"));
+        assert!(screen.contains("Folder:  /home/me/project/"));
+        assert!(screen.contains("Message: Import▏"));
+        assert!(screen.contains("To:      file:///r/trunk/project"));
+    }
+
+    #[test]
     fn the_checkout_popup_shows_its_three_lines() {
         let mut app = app();
         app.popup = Some(Popup::Checkout {
