@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-pub use xml::{ChangedPath, FileStatus, Info, Item, LogEntry, parse_info, parse_log, parse_status};
+pub use xml::{
+    ChangedPath, FileStatus, Info, Item, LogEntry, parse_info, parse_log, parse_status,
+    parse_status_all,
+};
 
 /// What went wrong when running `svn`.
 #[derive(Debug)]
@@ -201,6 +204,11 @@ impl Svn {
 
     pub fn status(&self) -> Result<Vec<FileStatus>> {
         xml::parse_status(&self.run(&["status", "--xml"])?)
+    }
+
+    /// Every path of the working copy, read locally: `svn status -v`.
+    pub fn status_all(&self) -> Result<Vec<FileStatus>> {
+        xml::parse_status_all(&self.run(&["status", "-v", "--xml"])?)
     }
 
     pub fn info(&self) -> Result<Info> {

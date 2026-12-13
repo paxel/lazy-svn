@@ -15,6 +15,8 @@ pub enum Item {
     Missing,
     Conflicted,
     Obstructed,
+    /// Unchanged; only listed when every file is asked for.
+    Normal,
     Other(String),
 }
 
@@ -30,7 +32,7 @@ impl Item {
             Item::Missing => '!',
             Item::Conflicted => 'C',
             Item::Obstructed => '~',
-            Item::Other(_) => ' ',
+            Item::Normal | Item::Other(_) => ' ',
         }
     }
 }
@@ -91,8 +93,18 @@ fn revision(node: Node<'_, '_>) -> Result<u64> {
         .ok_or_else(|| SvnError::Parse(format!("<{}> without revision", node.tag_name().name())))
 }
 
-/// Reads `svn status --xml`.
+/// Reads `svn status --xml`: the changed and unversioned paths.
 pub fn parse_status(text: &str) -> Result<Vec<FileStatus>> {
+    read_status(text, false)
+}
+
+/// Reads `svn status -v --xml`: every path of the working copy, unchanged ones as
+/// [`Item::Normal`].
+pub fn parse_status_all(text: &str) -> Result<Vec<FileStatus>> {
+    read_status(text, true)
+}
+
+fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
     let doc = document(text)?;
     let mut files = Vec::new();
     for entry in doc.descendants().filter(|n| n.has_tag_name("entry")) {
@@ -112,6 +124,7 @@ pub fn parse_status(text: &str) -> Result<Vec<FileStatus>> {
             "obstructed" => Item::Obstructed,
             _ if status.attribute("props") == Some("conflicted") => Item::Conflicted,
             "normal" if props_modified => Item::Modified,
+            "normal" if all => Item::Normal,
             "normal" | "none" | "external" | "ignored" => continue,
             other => Item::Other(other.to_string()),
         };
@@ -221,6 +234,27 @@ mod tests {
     fn status_skips_unchanged_entries() {
         let xml = r#"<status><target path="."><entry path="p"><wc-status item="normal" props="none" revision="1"/></entry></target></status>"#;
         assert!(parse_status(xml).unwrap().is_empty());
+    }
+
+    #[test]
+    fn status_of_every_file_keeps_unchanged_ones() {
+        let xml = r#"<status><target path="."><entry path="."><wc-status item="normal" props="none" revision="1"/></entry><entry path="a.txt"><wc-status item="modified" props="none" revision="1"/></entry><entry path="ext"><wc-status item="external" props="none"/></entry><entry path="i.log"><wc-status item="ignored" props="none"/></entry></target></status>"#;
+        let files = parse_status_all(xml).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                FileStatus {
+                    path: ".".into(),
+                    item: Item::Normal
+                },
+                FileStatus {
+                    path: "a.txt".into(),
+                    item: Item::Modified
+                },
+            ]
+        );
+        assert_eq!(Item::Normal.letter(), ' ');
+        assert_eq!(parse_status(xml).unwrap().len(), 1);
     }
 
     #[test]

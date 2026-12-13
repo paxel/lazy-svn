@@ -153,6 +153,8 @@ pub struct App {
     pub info: Option<Info>,
     pub files: Vec<FileStatus>,
     pub file_selected: usize,
+    /// The Files panel lists every file of the working copy, not only the changes.
+    pub all_files: bool,
     /// Paths marked with Space; a commit takes these, or every change when empty.
     pub marks: BTreeSet<String>,
     pub popup: Option<Popup>,
@@ -208,6 +210,7 @@ impl App {
             info: None,
             files: Vec::new(),
             file_selected: 0,
+            all_files: false,
             marks: BTreeSet::new(),
             popup: None,
             external: None,
@@ -396,14 +399,7 @@ impl App {
             Ok(info) => self.info = Some(info),
             Err(e) => self.message = Some(e.to_string()),
         }
-        match self.svn.status() {
-            Ok(files) => self.files = files,
-            Err(e) => self.message = Some(e.to_string()),
-        }
-        let shown = self.visible_files().len();
-        self.file_selected = self.file_selected.min(shown.saturating_sub(1));
-        let files = &self.files;
-        self.marks.retain(|m| files.iter().any(|f| &f.path == m));
+        self.read_files();
         self.log.clear();
         self.log_selected = 0;
         self.log_done = false;
@@ -412,6 +408,34 @@ impl App {
         self.saved_log = None;
         self.log_store = self.open_log_store();
         self.load_stored_log();
+        self.show_selected();
+    }
+
+    /// Reads the Files list: the changes, or every file when `all_files` is on.
+    fn read_files(&mut self) {
+        let files = if self.all_files {
+            self.svn.status_all()
+        } else {
+            self.svn.status()
+        };
+        match files {
+            Ok(files) => self.files = files,
+            Err(e) => self.message = Some(e.to_string()),
+        }
+        let shown = self.visible_files().len();
+        self.file_selected = self.file_selected.min(shown.saturating_sub(1));
+        let files = &self.files;
+        self.marks.retain(|m| files.iter().any(|f| &f.path == m));
+    }
+
+    /// Switches the Files list between the changes and every file.
+    fn toggle_all_files(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        self.all_files = !self.all_files;
+        self.file_selected = 0;
+        self.read_files();
         self.show_selected();
     }
 
@@ -629,9 +653,11 @@ impl App {
             return view.clone();
         }
         let text = match file.item {
-            Item::Unversioned => {
+            Item::Unversioned | Item::Normal => {
                 let path = self.svn.dir().join(&file.path);
-                if path.is_dir() {
+                if path.is_dir() && file.item == Item::Normal {
+                    Ok("(directory)".to_string())
+                } else if path.is_dir() {
                     Ok("(unversioned directory)".to_string())
                 } else {
                     std::fs::read(&path)
@@ -947,6 +973,7 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
+            KeyCode::Char('A') => self.toggle_all_files(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
@@ -1164,7 +1191,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  /: filter  q: quit"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  A: all files  /: filter"
             }
             Panel::Log => {
                 "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
@@ -2130,6 +2157,21 @@ pub(crate) mod tests {
             vec![std::path::PathBuf::from("/nonexistent")]
         );
         assert_eq!(app.message, None);
+    }
+
+    #[test]
+    fn shift_a_in_the_files_switches_to_every_file_and_back() {
+        let mut app = app();
+        files(&mut app);
+        app.file_selected = 2;
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(app.all_files);
+        assert_eq!(app.file_selected, 0);
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(!app.all_files);
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(!app.all_files);
     }
 
     #[test]

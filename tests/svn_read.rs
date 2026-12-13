@@ -178,3 +178,32 @@ fn switching_working_copies_reads_the_new_one_and_remembers_it() {
     assert_eq!(recent.first(), Some(&second.wc.canonicalize().unwrap()));
     assert_eq!(recent.len(), 2);
 }
+
+#[test]
+fn every_file_lists_unchanged_files_and_shows_their_content() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("same.txt", "unchanged\n");
+    f.svn(&["add", "-q", "same.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add same"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    assert!(app.files.is_empty());
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(
+        ratatui::crossterm::event::KeyCode::Char('A'),
+    ));
+    let listed: Vec<(&str, Item)> = app
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.item.clone()))
+        .collect();
+    assert_eq!(listed, [(".", Item::Normal), ("same.txt", Item::Normal)]);
+    assert_eq!(app.main, ["(directory)"]);
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(
+        ratatui::crossterm::event::KeyCode::Char('j'),
+    ));
+    assert_eq!(app.main, ["unchanged"]);
+}

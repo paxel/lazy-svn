@@ -176,13 +176,16 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
     };
     let typing = app.filtering && app.focus == panel;
     let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
+    let name = if panel == Panel::Files && app.all_files {
+        "Files (all)"
+    } else {
+        panel.title()
+    };
     let title = match (filter.is_empty(), typing) {
-        _ if search.is_some() && !typing => {
-            format!(" [{number}] {} search: {} ", panel.title(), filter)
-        }
-        (_, true) => format!(" [{number}] {} /{filter}▏ ", panel.title()),
-        (false, false) => format!(" [{number}] {} /{filter} ", panel.title()),
-        (true, false) => format!(" [{number}] {} ", panel.title()),
+        _ if search.is_some() && !typing => format!(" [{number}] {name} search: {filter} "),
+        (_, true) => format!(" [{number}] {name} /{filter}▏ "),
+        (false, false) => format!(" [{number}] {name} /{filter} "),
+        (true, false) => format!(" [{number}] {name} "),
     };
     let block = Block::bordered().title(title);
     if app.focus == panel && !app.main_focused {
@@ -222,6 +225,7 @@ fn item_color(item: &Item) -> Color {
         Item::Added => Color::Green,
         Item::Deleted | Item::Missing | Item::Conflicted | Item::Obstructed => Color::Red,
         Item::Unversioned | Item::Other(_) => Color::Gray,
+        Item::Normal => Color::Reset,
     }
 }
 
@@ -531,6 +535,19 @@ pub(crate) mod tests {
         app.focus = Panel::Log;
         app.filtering = true;
         assert!(render(&app).contains("Enter: search the server"));
+    }
+
+    #[test]
+    fn every_file_shows_in_the_title_without_a_letter() {
+        let mut app = app();
+        app.all_files = true;
+        app.files = vec![crate::svn::FileStatus {
+            path: "same.txt".into(),
+            item: Item::Normal,
+        }];
+        let screen = render(&app);
+        assert!(screen.contains("[2] Files (all)"));
+        assert!(screen.contains("│    same.txt"));
     }
 
     #[test]
