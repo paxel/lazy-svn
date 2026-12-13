@@ -2654,7 +2654,7 @@ impl App {
             return;
         };
         let paths: Vec<String> = self.marks.iter().cloned().collect();
-        let patch = match self.svn.diff_patch(&paths) {
+        let patch = match self.svn.diff_git(&paths) {
             Ok(patch) if patch.trim().is_empty() => {
                 self.message = Some("No local changes to stash.".to_string());
                 return;
@@ -2713,11 +2713,15 @@ impl App {
             return;
         };
         let file = shelf.file.display().to_string();
-        let result = self.svn.patch(&file, false);
+        let result = self.svn.patch(&file, self.patch_strip(), false);
+        // A conflict (`C`), a rejected hunk or a skipped path: the output is in English.
         let partial = result.as_ref().is_ok_and(|out| {
-            ["rejected", "Skipped", "Summary of conflicts"]
-                .iter()
-                .any(|word| out.contains(word))
+            out.lines().any(|l| {
+                l.starts_with("C ")
+                    || l.starts_with("Skipped")
+                    || l.contains("rejected hunk")
+                    || l.starts_with("svn: ")
+            })
         });
         let applied = result.is_ok();
         self.after_change(result);
@@ -2775,6 +2779,22 @@ impl App {
         });
     }
 
+    /// How many folders `svn patch` leaves out of a git-format patch's paths: svn writes
+    /// them from the repository root, so the working copy's own path, `trunk/sub` for
+    /// a checkout of `^/trunk/sub`.
+    fn patch_strip(&self) -> usize {
+        self.info
+            .as_ref()
+            .map(|i| {
+                i.relative_url
+                    .trim_start_matches('^')
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .count()
+            })
+            .unwrap_or_default()
+    }
+
     /// A typed path, relative to the working copy unless it is absolute.
     fn wc_relative(&self, path: &str) -> std::path::PathBuf {
         self.svn.dir().join(path)
@@ -2783,7 +2803,7 @@ impl App {
     /// Writes the changes of the marked files, or all local changes, to `path` as a patch.
     fn write_patch(&mut self, path: &str) {
         let paths: Vec<String> = self.marks.iter().cloned().collect();
-        let diff = match self.svn.diff_patch(&paths) {
+        let diff = match self.svn.diff_git(&paths) {
             Ok(diff) => diff,
             Err(e) => {
                 self.message = Some(e.to_string());
@@ -2805,7 +2825,7 @@ impl App {
     /// applying it.
     fn preview_patch(&mut self, path: &str) {
         let file = self.wc_relative(path).display().to_string();
-        match self.svn.patch(&file, true) {
+        match self.svn.patch(&file, self.patch_strip(), true) {
             Ok(output) => {
                 self.main = if output.trim().is_empty() {
                     vec!["The patch changes nothing here.".to_string()]
@@ -2927,7 +2947,7 @@ impl App {
             Pending::Switch { url } => self.svn.switch(url),
             Pending::Update => self.svn.update(),
             Pending::MergeBranch { source } => self.svn.merge(source),
-            Pending::Patch { file } => self.svn.patch(file, false),
+            Pending::Patch { file } => self.svn.patch(file, self.patch_strip(), false),
             Pending::DropStash { file } => {
                 if let Err(e) = std::fs::remove_file(file) {
                     self.message = Some(format!("Cannot drop the stash: {e}"));
