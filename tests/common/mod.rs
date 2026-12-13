@@ -53,6 +53,18 @@ impl Fixture {
         Fixture { _dir: dir, url, wc }
     }
 
+    /// Lets the repository change log messages, with a `pre-revprop-change` hook that
+    /// allows everything.
+    pub fn allow_revprop_changes(&self) {
+        let hook = self._dir.path().join("repo/hooks/pre-revprop-change");
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
     pub fn write(&self, name: &str, content: &str) {
         std::fs::write(self.wc.join(name), content).unwrap();
     }

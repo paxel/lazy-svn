@@ -207,3 +207,145 @@ fn every_file_lists_unchanged_files_and_shows_their_content() {
     ));
     assert_eq!(app.main, ["unchanged"]);
 }
+
+#[test]
+fn a_revisions_changed_path_shows_its_own_diff() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "one\n");
+    f.write("b.txt", "bee\n");
+    f.svn(&["add", "-q", "a.txt", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a and b"]);
+    f.write("a.txt", "two\n");
+    f.svn(&["rm", "-q", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Change a, drop b"]);
+    f.svn(&["update", "-q"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    while app.log_is_loading() {
+        app.tick();
+    }
+    let press = |app: &mut lazy_svn::app::App, code| {
+        app.handle_key(ratatui::crossterm::event::KeyEvent::from(code))
+    };
+    use ratatui::crossterm::event::KeyCode;
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Enter);
+    let paths: Vec<String> = app
+        .log_paths
+        .as_ref()
+        .unwrap()
+        .paths
+        .iter()
+        .map(|p| format!("{} {}", p.action, p.path))
+        .collect();
+    assert_eq!(paths, ["M /trunk/a.txt", "D /trunk/b.txt"]);
+    assert!(app.main.contains(&"-one".to_string()));
+    assert!(app.main.contains(&"+two".to_string()));
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.message, None);
+    assert!(app.main.contains(&"-bee".to_string()));
+}
+
+#[test]
+fn a_files_history_lists_only_its_revisions() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let f = Fixture::new();
+    f.write("a.txt", "1\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("b.txt", "1\n");
+    f.svn(&["add", "-q", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add b"]);
+    f.write("a.txt", "2\n");
+    f.svn(&["commit", "-q", "-m", "Change a"]);
+    f.svn(&["update", "-q"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    app.handle_key(KeyEvent::from(KeyCode::Char('A')));
+    app.file_selected = app.files.iter().position(|f| f.path == "a.txt").unwrap();
+    app.handle_key(KeyEvent::from(KeyCode::Char('L')));
+    while app.log_is_loading() {
+        app.tick();
+    }
+    let messages: Vec<&str> = app.log.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(messages, ["Change a", "Add a"]);
+    app.handle_key(KeyEvent::from(KeyCode::Esc));
+    while app.log_is_loading() {
+        app.tick();
+    }
+    assert_eq!(app.log.len(), 4);
+}
+
+#[test]
+fn b_shows_who_changed_each_line() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let f = Fixture::new();
+    f.write("a.txt", "first\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "first\nsecond\n");
+    f.svn(&["commit", "-q", "-m", "Grow a"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    app.handle_key(KeyEvent::from(KeyCode::Char('A')));
+    app.file_selected = app.files.iter().position(|f| f.path == "a.txt").unwrap();
+    app.handle_key(KeyEvent::from(KeyCode::Char('b')));
+    assert_eq!(app.message, None);
+    assert!(app.main_focused);
+    let lines: Vec<String> = app
+        .main
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].starts_with("2 ") && lines[0].ends_with(" first"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].starts_with("3 ") && lines[1].ends_with(" second"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_marked_base_revision_diffs_against_the_selected_one() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let f = Fixture::new();
+    f.write("a.txt", "one\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "two\n");
+    f.svn(&["commit", "-q", "-m", "Two"]);
+    f.write("a.txt", "three\n");
+    f.svn(&["commit", "-q", "-m", "Three"]);
+    f.svn(&["update", "-q"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    while app.log_is_loading() {
+        app.tick();
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('W')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    assert_eq!(app.message, None);
+    assert!(app.main.contains(&"-three".to_string()), "{:?}", app.main);
+    assert!(app.main.contains(&"+one".to_string()), "{:?}", app.main);
+}

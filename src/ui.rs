@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Panel, Popup, inner_rows, list_offset};
+use crate::app::{App, Panel, Popup, RevisionPaths, inner_rows, list_offset};
 use crate::svn::Item;
 
 /// Where each part of the screen is drawn.
@@ -155,6 +155,28 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Reword { revision, message } => {
+            let mut text = message.clone();
+            text.push('▏');
+            let block = Block::bordered()
+                .title(format!(" Log message of r{revision} "))
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+                area,
+            );
+        }
+        Popup::Confirm { question, .. } => {
+            let lines = vec![
+                Line::from(question.clone()),
+                Line::raw(""),
+                Line::from("y: yes   any other key: cancel"),
+            ];
+            let block = Block::bordered()
+                .title(" Confirm ")
+                .border_style(Style::new().fg(Color::Yellow));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::ConfirmRevert { paths } => {
             let mut lines = vec![
                 Line::from("Throw away the local changes of:"),
@@ -201,11 +223,21 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
     };
     let typing = app.filtering && app.focus == panel;
     let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
-    let name = if panel == Panel::Files && app.all_files {
-        "Files (all)"
-    } else {
-        panel.title()
+    let mut name = match (panel, &app.all_files) {
+        (Panel::Files, true) => "Files (all)".to_string(),
+        _ => panel.title().to_string(),
     };
+    if panel == Panel::Log {
+        if let Some(target) = &app.log_target {
+            name.push_str(&format!(" of {}", target.label));
+        }
+        if let Some(open) = &app.log_paths {
+            name.push_str(&format!(" r{}", open.revision));
+        }
+        if let Some(base) = app.diff_base {
+            name.push_str(&format!(" compared to r{base}"));
+        }
+    }
     let title = match (filter.is_empty(), typing) {
         _ if search.is_some() && !typing => format!(" [{number}] {name} search: {filter} "),
         (_, true) => format!(" [{number}] {name} /{filter}▏ "),
@@ -307,7 +339,37 @@ fn diff_line(line: &str) -> Line<'static> {
     }
 }
 
+/// The changed paths of the revision opened in the Log, with their action letter.
+fn draw_paths(frame: &mut Frame, app: &App, area: Rect, open: &RevisionPaths) {
+    let items: Vec<ListItem> = open
+        .paths
+        .iter()
+        .map(|p| {
+            let color = match p.action.as_str() {
+                "A" => Color::Green,
+                "D" => Color::Red,
+                _ => Color::Yellow,
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{} ", p.action), Style::new().fg(color)),
+                Span::raw(p.path.clone()),
+            ]))
+        })
+        .collect();
+    let selected = (!open.paths.is_empty()).then_some(open.selected);
+    let mut state = ListState::default()
+        .with_offset(list_offset(open.selected, inner_rows(area)))
+        .with_selected(selected);
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Log))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some(open) = &app.log_paths {
+        return draw_paths(frame, app, area, open);
+    }
     let visible = app.visible_log();
     let mut items: Vec<ListItem> = visible
         .iter()
@@ -376,6 +438,9 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(format!("Directory:  {}", app.svn.dir().display())),
         ],
         (Panel::Files, _) => app.main.iter().map(|l| diff_line(l)).collect(),
+        (Panel::Log, _) if app.log_paths.is_some() || app.diff_base.is_some() => {
+            app.main.iter().map(|l| diff_line(l)).collect()
+        }
         _ => app.main.iter().map(|l| Line::raw(l.clone())).collect(),
     };
     let block = if app.main_focused {
@@ -617,6 +682,62 @@ pub(crate) mod tests {
         assert!(screen.contains("Add to the svn:ignore of build:"));
         assert!(screen.contains("*.log▏"));
         assert!(screen.contains("Enter: add to svn:ignore"));
+    }
+
+    #[test]
+    fn an_open_revision_lists_its_paths_and_colours_the_diff() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.log_paths = Some(RevisionPaths {
+            revision: 7,
+            paths: vec![
+                crate::svn::ChangedPath {
+                    action: "A".into(),
+                    path: "/trunk/new.txt".into(),
+                },
+                crate::svn::ChangedPath {
+                    action: "D".into(),
+                    path: "/trunk/old.txt".into(),
+                },
+            ],
+            selected: 0,
+        });
+        app.main = vec!["+added".into()];
+        let screen = render(&app);
+        assert!(screen.contains("[3] Log r7"));
+        assert!(screen.contains("A /trunk/new.txt"));
+        assert!(screen.contains("D /trunk/old.txt"));
+        assert!(screen.contains("t: undo  Esc: back"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(36, 1)].fg, Color::Green);
+    }
+
+    #[test]
+    fn a_confirmation_shows_its_question() {
+        let mut app = app();
+        app.popup = Some(Popup::Confirm {
+            question: "Update a.txt to r3?".into(),
+            action: crate::app::Pending::UpdateTo {
+                revision: 3,
+                path: "a.txt".into(),
+            },
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Update a.txt to r3?"));
+        assert!(screen.contains("y: yes"));
+    }
+
+    #[test]
+    fn the_reword_popup_names_the_revision() {
+        let mut app = app();
+        app.popup = Some(Popup::Reword {
+            revision: 9,
+            message: "Fix typo".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Log message of r9"));
+        assert!(screen.contains("Fix typo▏"));
     }
 
     #[test]

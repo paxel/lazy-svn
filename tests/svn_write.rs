@@ -233,3 +233,115 @@ fn shift_c_cleans_up_a_working_copy() {
     assert_eq!(app.message, None);
     assert!(app.command_lines().iter().any(|l| l == "svn cleanup"));
 }
+
+#[test]
+fn shift_u_updates_a_file_to_an_older_revision() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "old\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "new\n");
+    f.svn(&["commit", "-q", "-m", "Change a"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char('L'));
+    while app.log_is_loading() {
+        app.tick();
+    }
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('U'));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "old\n"
+    );
+}
+
+#[test]
+fn t_takes_back_a_revision_as_local_changes() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "keep\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "mistake\n");
+    f.svn(&["commit", "-q", "-m", "Oops"]);
+    f.svn(&["update", "-q"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    while app.log_is_loading() {
+        app.tick();
+    }
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('t'));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "keep\n"
+    );
+    assert!(app.files.iter().any(|f| f.path == "a.txt"));
+}
+
+#[test]
+fn w_changes_a_log_message_only_where_the_server_allows_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Tpyo"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    while app.log_is_loading() {
+        app.tick();
+    }
+    let reword = |app: &mut App| {
+        press(app, KeyCode::Char('3'));
+        press(app, KeyCode::Char('w'));
+        for _ in 0.."Tpyo".len() {
+            press(app, KeyCode::Backspace);
+        }
+        type_text(app, "Typo");
+        press(app, KeyCode::Enter);
+    };
+    reword(&mut app);
+    assert!(
+        app.message
+            .as_deref()
+            .unwrap()
+            .contains("pre-revprop-change hook")
+    );
+    assert_eq!(app.log[0].message, "Tpyo");
+
+    f.allow_revprop_changes();
+    reword(&mut app);
+    assert_eq!(app.message, None);
+    assert_eq!(app.log[0].message, "Typo");
+    let output = std::process::Command::new("svn")
+        .args([
+            "log",
+            "-r",
+            "HEAD",
+            "-q",
+            "--xml",
+            "--with-revprop",
+            "svn:log",
+        ])
+        .arg(&f.url)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Typo"));
+}

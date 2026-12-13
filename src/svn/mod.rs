@@ -63,6 +63,9 @@ impl SvnError {
 /// svn's warning for a property that is not set.
 const NO_PROPERTY: &str = "W200017";
 
+/// svn's error when the repository has no `pre-revprop-change` hook.
+const NO_REVPROP_HOOK: &str = "E165006";
+
 /// svn's error for a path that did not exist in the revision asked for.
 const NO_LOCATION: &str = "E195012";
 
@@ -298,6 +301,45 @@ impl Svn {
         self.run(&with_paths(&["revert", "--depth", "infinity", "--"], paths))
     }
 
+    /// Brings `path` of the working copy to `revision`, newer or older.
+    pub fn update_to(&self, revision: u64, path: &str) -> Result<String> {
+        let revision = revision.to_string();
+        self.run(&["update", "-r", &revision, "--", path])
+    }
+
+    /// Takes back what `revision` changed in `source` (a URL), as local changes to
+    /// `target` in the working copy: a reverse merge.
+    pub fn reverse_merge(&self, revision: u64, source: &str, target: &str) -> Result<String> {
+        let change = format!("-{revision}");
+        self.run(&["merge", "-c", &change, "--", source, target])
+    }
+
+    /// Replaces the log message of `revision` in the repository of `url`.
+    pub fn set_log_message(&self, revision: u64, message: &str, url: &str) -> Result<String> {
+        let revision = revision.to_string();
+        let args = [
+            "propset",
+            "--revprop",
+            "-r",
+            &revision,
+            "--",
+            "svn:log",
+            message,
+            url,
+        ];
+        match self.run(&args) {
+            Err(SvnError::Failed { args, stderr }) if stderr.contains(NO_REVPROP_HOOK) => {
+                Err(SvnError::Failed {
+                    args,
+                    stderr: "The repository refuses to change log messages: it needs a \
+                             pre-revprop-change hook."
+                        .to_string(),
+                })
+            }
+            other => other,
+        }
+    }
+
     /// Removes stale working-copy locks and finishes interrupted operations.
     pub fn cleanup(&self) -> Result<String> {
         self.run(&["cleanup"])
@@ -317,6 +359,23 @@ impl Svn {
     /// Commits `paths`, or every change of the working copy when `paths` is empty.
     pub fn commit(&self, message: &str, paths: &[String]) -> Result<String> {
         self.run(&with_paths(&["commit", "-m", message, "--"], paths))
+    }
+
+    /// The changes of `target` from revision `from` to revision `to`.
+    pub fn diff_revisions(&self, from: u64, to: u64, target: &str) -> Result<String> {
+        let range = format!("{from}:{to}");
+        self.run(&["diff", "-r", &range, "--", target])
+    }
+
+    /// Each line of `target` with the revision and author that last changed it.
+    pub fn blame(&self, target: &str) -> Result<String> {
+        self.run(&["blame", "--", target])
+    }
+
+    /// What revision `revision` changed in `target`, a URL with a peg revision.
+    pub fn diff_change(&self, revision: u64, target: &str) -> Result<String> {
+        let change = revision.to_string();
+        self.run(&["diff", "-c", &change, "--", target])
     }
 
     /// The plain-text diff of one path against its base revision.
