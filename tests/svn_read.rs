@@ -232,7 +232,7 @@ fn a_revisions_changed_path_shows_its_own_diff() {
         app.handle_key(ratatui::crossterm::event::KeyEvent::from(code))
     };
     use ratatui::crossterm::event::KeyCode;
-    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('4'));
     press(&mut app, KeyCode::Enter);
     let paths: Vec<String> = app
         .log_paths
@@ -341,11 +341,56 @@ fn a_marked_base_revision_diffs_against_the_selected_one() {
     while app.log_is_loading() {
         app.tick();
     }
-    app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('4')));
     app.handle_key(KeyEvent::from(KeyCode::Char('W')));
     app.handle_key(KeyEvent::from(KeyCode::Char('j')));
     app.handle_key(KeyEvent::from(KeyCode::Char('j')));
     assert_eq!(app.message, None);
     assert!(app.main.contains(&"-three".to_string()), "{:?}", app.main);
     assert!(app.main.contains(&"+one".to_string()), "{:?}", app.main);
+}
+
+#[test]
+fn the_branches_panel_lists_branches_and_tags_and_shows_their_logs() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let f = Fixture::new();
+    let root = f.url.trim_end_matches("/trunk").to_string();
+    for folder in ["branches", "tags"] {
+        f.svn(&["mkdir", "-q", "-m", folder, &format!("{root}/{folder}")]);
+    }
+    f.svn(&[
+        "copy",
+        "-q",
+        "-m",
+        "Branch fix",
+        &f.url,
+        &format!("{root}/branches/fix"),
+    ]);
+    f.svn(&[
+        "copy",
+        "-q",
+        "-m",
+        "Tag 1.0",
+        &f.url,
+        &format!("{root}/tags/1.0"),
+    ]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    while app.branches_loading() {
+        app.tick();
+    }
+    assert_eq!(app.branch_names(), ["fix"]);
+    app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('[')));
+    assert_eq!(app.branch_names(), ["1.0"]);
+    app.handle_key(KeyEvent::from(KeyCode::Enter));
+    while app.log_is_loading() {
+        app.tick();
+    }
+    let messages: Vec<&str> = app.log.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(messages.first(), Some(&"Tag 1.0"));
 }

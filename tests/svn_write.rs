@@ -282,7 +282,7 @@ fn t_takes_back_a_revision_as_local_changes() {
     while app.log_is_loading() {
         app.tick();
     }
-    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('4'));
     press(&mut app, KeyCode::Char('t'));
     press(&mut app, KeyCode::Char('y'));
     assert_eq!(app.message, None);
@@ -309,7 +309,7 @@ fn w_changes_a_log_message_only_where_the_server_allows_it() {
         app.tick();
     }
     let reword = |app: &mut App| {
-        press(app, KeyCode::Char('3'));
+        press(app, KeyCode::Char('4'));
         press(app, KeyCode::Char('w'));
         for _ in 0.."Tpyo".len() {
             press(app, KeyCode::Backspace);

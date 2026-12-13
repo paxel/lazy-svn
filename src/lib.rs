@@ -1,6 +1,7 @@
 //! lazysvn: a lazygit-style terminal UI for Subversion.
 
 pub mod app;
+pub mod branches;
 pub mod cache;
 pub mod external;
 pub mod recent;

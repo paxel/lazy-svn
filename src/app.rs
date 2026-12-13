@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 
+use crate::branches::BranchTab;
 use crate::cache::LogStore;
 use crate::recent::{self, Recent};
 use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Svn, SvnError};
@@ -61,6 +62,8 @@ pub struct LogTarget {
 pub enum Panel {
     Info,
     Files,
+    /// The project's branches and tags, in two tabs.
+    Branches,
     Log,
     /// The command log under the main pane; Tab passes it by.
     Commands,
@@ -71,6 +74,7 @@ impl Panel {
         match self {
             Panel::Info => "Working copy",
             Panel::Files => "Files",
+            Panel::Branches => "Branches",
             Panel::Log => "Log",
             Panel::Commands => "Command log",
         }
@@ -79,7 +83,8 @@ impl Panel {
     fn next(self) -> Panel {
         match self {
             Panel::Info => Panel::Files,
-            Panel::Files => Panel::Log,
+            Panel::Files => Panel::Branches,
+            Panel::Branches => Panel::Log,
             Panel::Log | Panel::Commands => Panel::Info,
         }
     }
@@ -88,7 +93,8 @@ impl Panel {
         match self {
             Panel::Info => Panel::Log,
             Panel::Files => Panel::Info,
-            Panel::Log => Panel::Files,
+            Panel::Branches => Panel::Files,
+            Panel::Log => Panel::Branches,
             Panel::Commands => Panel::Log,
         }
     }
@@ -208,6 +214,32 @@ fn half_page(height: u16) -> usize {
     (usize::from(height.saturating_sub(2)) / 2).max(1)
 }
 
+/// The branches and tags of the project, or why they could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchLists {
+    pub branches: std::result::Result<Vec<String>, String>,
+    pub tags: std::result::Result<Vec<String>, String>,
+}
+
+impl Default for BranchLists {
+    fn default() -> Self {
+        BranchLists {
+            branches: Ok(Vec::new()),
+            tags: Ok(Vec::new()),
+        }
+    }
+}
+
+impl BranchLists {
+    /// The list of `tab`, or the error reading it.
+    pub fn of(&self, tab: BranchTab) -> &std::result::Result<Vec<String>, String> {
+        match tab {
+            BranchTab::Branches => &self.branches,
+            BranchTab::Tags => &self.tags,
+        }
+    }
+}
+
 pub struct App {
     pub svn: Svn,
     pub focus: Panel,
@@ -242,6 +274,14 @@ pub struct App {
     pub diff_base: Option<u64>,
     /// The file whose history the Log shows; `None` shows the working copy's.
     pub log_target: Option<LogTarget>,
+    /// The project root above `trunk`, `branches` and `tags`; `None` without that layout.
+    pub branch_root: Option<String>,
+    /// The tab the Branches panel shows.
+    pub branch_tab: BranchTab,
+    pub branch_lists: BranchLists,
+    pub branch_selected: usize,
+    /// The branches and tags being read in the background.
+    branches_loading: Option<Receiver<BranchLists>>,
     /// The working copy's log while a file's history stands in for it.
     saved_history: Option<SavedLog>,
     /// Where the log is kept between starts; `None` keeps nothing.
@@ -295,6 +335,11 @@ impl App {
             log_paths: None,
             diff_base: None,
             log_target: None,
+            branch_root: None,
+            branch_tab: BranchTab::Branches,
+            branch_lists: BranchLists::default(),
+            branch_selected: 0,
+            branches_loading: None,
             saved_history: None,
             cache_dir: None,
             state_dir: None,
@@ -490,7 +535,106 @@ impl App {
         self.saved_history = None;
         self.log_store = self.open_log_store();
         self.load_stored_log();
+        self.read_branches();
         self.show_selected();
+    }
+
+    /// Reads the project's branches and tags in the background.
+    fn read_branches(&mut self) {
+        self.branch_root = self
+            .info
+            .as_ref()
+            .and_then(|i| crate::branches::project_root(&i.url));
+        self.branch_lists = BranchLists::default();
+        self.branches_loading = None;
+        let Some(root) = self.branch_root.clone() else {
+            return;
+        };
+        let svn = self.svn.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let read = |tab: BranchTab| {
+                svn.list_folders(&format!("{root}/{}", tab.folder()))
+                    .map_err(|e| e.to_string())
+            };
+            let lists = BranchLists {
+                branches: read(BranchTab::Branches),
+                tags: read(BranchTab::Tags),
+            };
+            // The receiver is gone when a reload started over.
+            let _ = sender.send(lists);
+        });
+        self.branches_loading = Some(receiver);
+    }
+
+    pub fn branches_loading(&self) -> bool {
+        self.branches_loading.is_some()
+    }
+
+    /// Takes the branches and tags once they are read. Returns whether they were.
+    fn take_branches(&mut self) -> bool {
+        let Some(receiver) = &self.branches_loading else {
+            return false;
+        };
+        let lists = match receiver.try_recv() {
+            Ok(lists) => lists,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => BranchLists {
+                branches: Err("the branch reader stopped".into()),
+                tags: Err("the branch reader stopped".into()),
+            },
+        };
+        self.branches_loading = None;
+        self.branch_lists = lists;
+        self.branch_selected = self
+            .branch_selected
+            .min(self.branch_names().len().saturating_sub(1));
+        if self.focus == Panel::Branches {
+            self.show_selected();
+        }
+        true
+    }
+
+    /// The names the Branches panel lists in its current tab.
+    pub fn branch_names(&self) -> &[String] {
+        match self.branch_lists.of(self.branch_tab) {
+            Ok(names) => names,
+            Err(_) => &[],
+        }
+    }
+
+    /// The URL of the selected branch or tag.
+    fn selected_branch_url(&self) -> Option<String> {
+        let root = self.branch_root.as_ref()?;
+        let name = self.branch_names().get(self.branch_selected)?;
+        Some(crate::branches::url_of(root, self.branch_tab, name))
+    }
+
+    /// Shows the other tab of the Branches panel.
+    fn switch_branch_tab(&mut self) {
+        if self.focus != Panel::Branches {
+            return;
+        }
+        self.branch_tab = self.branch_tab.other();
+        self.branch_selected = 0;
+        self.show_selected();
+    }
+
+    /// Shows the selected branch's or tag's log in the Log panel.
+    fn open_branch_log(&mut self) {
+        let Some(url) = self.selected_branch_url() else {
+            return;
+        };
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        self.open_log(LogTarget {
+            arg: url,
+            wc_path: None,
+            label: format!("{}/{name}", self.branch_tab.folder()),
+        });
     }
 
     /// Reads the Files list: the changes, or every file when `all_files` is on.
@@ -605,7 +749,7 @@ impl App {
 
     /// Takes a finished log page, if any. Returns whether the screen changed.
     pub fn tick(&mut self) -> bool {
-        let journal = self.follow_journal();
+        let journal = self.follow_journal() | self.take_branches();
         let Some((read, receiver)) = &self.log_loading else {
             return journal;
         };
@@ -736,6 +880,7 @@ impl App {
                 .cloned()
                 .into_iter()
                 .collect(),
+            Panel::Branches => self.selected_branch_url().into_iter().collect(),
             Panel::Info => Vec::new(),
         };
     }
@@ -835,9 +980,13 @@ impl App {
 
     /// Shows the history of the selected file in the Log, in place of the working copy's.
     fn open_history(&mut self) {
-        let Some(target) = self.history_target() else {
-            return;
-        };
+        if let Some(target) = self.history_target() {
+            self.open_log(target);
+        }
+    }
+
+    /// Shows the log of `target` in the Log, in place of the working copy's.
+    fn open_log(&mut self, target: LogTarget) {
         self.end_search();
         self.log_filter.clear();
         self.log_paths = None;
@@ -968,6 +1117,7 @@ impl App {
                 None => Some((self.log_selected, self.visible_log().len())),
             },
             Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
+            Panel::Branches => Some((self.branch_selected, self.branch_names().len())),
             Panel::Info => None,
         }
     }
@@ -997,6 +1147,7 @@ impl App {
                 }
             }
             Panel::Commands => self.command_selected = index,
+            Panel::Branches => self.branch_selected = index,
             Panel::Info => {}
         }
         self.show_selected();
@@ -1022,6 +1173,7 @@ impl App {
             Panel::Files => self.areas.files,
             Panel::Log => self.areas.log,
             Panel::Commands => self.areas.commands,
+            Panel::Branches => self.areas.branches,
             Panel::Info => self.areas.info,
         };
         half_page(area.height)
@@ -1511,8 +1663,10 @@ impl App {
             KeyCode::BackTab => self.focus(self.focus.previous()),
             KeyCode::Char('1') => self.focus(Panel::Info),
             KeyCode::Char('2') => self.focus(Panel::Files),
-            KeyCode::Char('3') => self.focus(Panel::Log),
-            KeyCode::Char('4') if self.show_commands => self.focus(Panel::Commands),
+            KeyCode::Char('3') => self.focus(Panel::Branches),
+            KeyCode::Char('4') => self.focus(Panel::Log),
+            KeyCode::Char('5') if self.show_commands => self.focus(Panel::Commands),
+            KeyCode::Char('[') | KeyCode::Char(']') => self.switch_branch_tab(),
             KeyCode::Char('@') => self.toggle_commands(),
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('d') if control(key) => self.move_by(self.half_list(), true),
@@ -1543,6 +1697,7 @@ impl App {
                 })
             }
             KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
+            KeyCode::Enter if self.focus == Panel::Branches => self.open_branch_log(),
             KeyCode::Enter if self.focus == Panel::Log && self.log_paths.is_none() => {
                 self.open_paths()
             }
@@ -1581,7 +1736,7 @@ impl App {
             Panel::Files => Some(&mut self.files_filter),
             Panel::Log if self.log_paths.is_some() => None,
             Panel::Log => Some(&mut self.log_filter),
-            Panel::Info | Panel::Commands => None,
+            Panel::Info | Panel::Branches | Panel::Commands => None,
         }
     }
 
@@ -1601,7 +1756,7 @@ impl App {
             Panel::Files => self.file_selected = 0,
             Panel::Log if back => {}
             Panel::Log => self.log_selected = 0,
-            Panel::Info | Panel::Commands => {}
+            Panel::Info | Panel::Branches | Panel::Commands => {}
         }
         self.show_selected();
     }
@@ -1699,6 +1854,7 @@ impl App {
         let panel = [
             (Panel::Info, areas.info),
             (Panel::Files, areas.files),
+            (Panel::Branches, areas.branches),
             (Panel::Log, areas.log),
             (Panel::Commands, areas.commands),
         ]
@@ -1786,8 +1942,9 @@ impl App {
                 "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
             }
             Panel::Info => {
-                "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
+                "Enter: switch working copy  u: update  C: cleanup  Tab/1-5: panel  r: reload  @: command log"
             }
+            Panel::Branches => "[/]: branches/tags  j/k: select  Enter: log  Tab: panels  q: quit",
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
@@ -1817,11 +1974,15 @@ pub(crate) mod tests {
         let mut app = app();
         assert_eq!(app.focus, Panel::Files);
         app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Panel::Branches);
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Info);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Panel::Log);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Panel::Branches);
     }
 
     #[test]
@@ -1830,6 +1991,8 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('1')));
         assert_eq!(app.focus, Panel::Info);
         app.handle_key(key(KeyCode::Char('3')));
+        assert_eq!(app.focus, Panel::Branches);
+        app.handle_key(key(KeyCode::Char('4')));
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.focus, Panel::Files);
@@ -2098,7 +2261,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Enter));
         app.handle_key(key(KeyCode::Tab));
         assert!(!app.main_focused);
-        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(app.focus, Panel::Branches);
     }
 
     fn many_files(app: &mut App, count: usize) {
@@ -2133,12 +2296,12 @@ pub(crate) mod tests {
         let mut app = app();
         many_files(&mut app, 30);
         app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30), true);
-        // The Files panel is 13 rows high: 11 inside the border, half of it 5.
+        // The Files panel is 10 rows high: 8 inside the border, half of it 4.
         app.handle_key(ctrl('d'));
-        assert_eq!(app.file_selected, 5);
+        assert_eq!(app.file_selected, 4);
         app.handle_key(ctrl('d'));
         app.handle_key(ctrl('u'));
-        assert_eq!(app.file_selected, 5);
+        assert_eq!(app.file_selected, 4);
         assert!(app.marks.is_empty());
         assert!(!app.quit);
     }
@@ -2545,8 +2708,8 @@ pub(crate) mod tests {
         app.handle_mouse(click(3, 4));
         app.handle_mouse(click(3, 9));
         assert_eq!(app.file_selected, 2);
-        // The Log panel starts at row 17; its third revision is drawn on row 20.
-        app.handle_mouse(click(3, 20));
+        // The Log panel starts at row 19; its third revision is drawn on row 22.
+        app.handle_mouse(click(3, 22));
         assert_eq!(app.focus, Panel::Log);
         assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1));
         app.handle_mouse(click(3, 1));
@@ -2563,13 +2726,13 @@ pub(crate) mod tests {
         screen(&mut app);
         many_files(&mut app, 30);
         app.handle_key(key(KeyCode::Char('G')));
-        // 11 rows shown, the last one selected: the list shows f19 to f29.
+        // 8 rows shown, the last one selected: the list shows f22 to f29.
         assert_eq!(
             list_offset(app.file_selected, inner_rows(app.areas.files)),
-            19
+            22
         );
         app.handle_mouse(click(3, 5));
-        assert_eq!(app.file_selected, 19);
+        assert_eq!(app.file_selected, 22);
     }
 
     #[test]
@@ -2609,7 +2772,7 @@ pub(crate) mod tests {
     #[test]
     fn four_focuses_the_command_log_and_at_hides_it() {
         let mut app = app();
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Char('5')));
         assert_eq!(app.focus, Panel::Commands);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Info);
@@ -2617,7 +2780,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('@')));
         assert!(!app.show_commands);
         assert_eq!(app.focus, Panel::Files);
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Char('5')));
         assert_eq!(app.focus, Panel::Files);
         app.handle_key(key(KeyCode::Char('@')));
         assert!(app.show_commands);
@@ -2633,7 +2796,7 @@ pub(crate) mod tests {
         assert!(app.follow_journal());
         assert!(!app.follow_journal());
         assert_eq!(app.command_selected, 4);
-        app.handle_key(key(KeyCode::Char('4')));
+        app.handle_key(key(KeyCode::Char('5')));
         assert_eq!(app.main, ["line 4"]);
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.main, ["line 3"]);
@@ -2763,7 +2926,7 @@ pub(crate) mod tests {
         assert_eq!(app.file_selected, 0);
         app.handle_key(key(KeyCode::Char('A')));
         assert!(!app.all_files);
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Char('A')));
         assert!(!app.all_files);
     }
@@ -2789,7 +2952,7 @@ pub(crate) mod tests {
         assert!(matches!(&app.popup, Some(Popup::Rename { to, .. }) if to == "q"));
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.popup, None);
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Char('m')));
         assert_eq!(app.popup, None);
     }
@@ -2854,7 +3017,7 @@ pub(crate) mod tests {
                     .is_some_and(|m| m.ends_with("is not a file to edit."))
             );
         }
-        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Char('e')));
         assert_eq!(app.external, None);
     }
@@ -3112,6 +3275,59 @@ pub(crate) mod tests {
         let stored = app.log_store.as_ref().unwrap().read().unwrap();
         assert_eq!(stored[1].message, "Better");
         assert_eq!(stored.len(), 2);
+    }
+
+    /// An app on trunk with two branches and one tag read.
+    fn with_branches() -> App {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.branch_root = Some("file:///nonexistent".into());
+        app.branch_lists = BranchLists {
+            branches: Ok(vec!["fix".into(), "ui".into()]),
+            tags: Ok(vec!["1.0".into()]),
+        };
+        app.focus = Panel::Branches;
+        app
+    }
+
+    #[test]
+    fn the_branches_panel_has_two_tabs_and_enter_shows_a_log() {
+        let mut app = with_branches();
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.main, ["file:///nonexistent/branches/ui"]);
+        app.handle_key(key(KeyCode::Char(']')));
+        assert_eq!(app.branch_tab, BranchTab::Tags);
+        assert_eq!(app.branch_selected, 0);
+        assert_eq!(app.main, ["file:///nonexistent/tags/1.0"]);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(
+            app.log_target,
+            Some(LogTarget {
+                arg: "file:///nonexistent/tags/1.0".into(),
+                wc_path: None,
+                label: "tags/1.0".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.log_target, None);
+    }
+
+    #[test]
+    fn the_branches_come_from_the_folders_beside_trunk() {
+        let mut app = App::new(Svn::new(".").with_program("true"));
+        app.info = Some(trunk());
+        app.read_branches();
+        assert_eq!(app.branch_root.as_deref(), Some("file:///nonexistent"));
+        while app.branches_loading() {
+            app.tick();
+        }
+        assert_eq!(app.branch_lists, BranchLists::default());
+        assert!(
+            app.command_lines()
+                .iter()
+                .any(|l| l.ends_with("list -- file:///nonexistent/branches"))
+        );
     }
 
     #[test]

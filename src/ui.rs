@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{App, Panel, Popup, RevisionPaths, inner_rows, list_offset};
+use crate::branches::BranchTab;
 use crate::svn::Item;
 
 /// Where each part of the screen is drawn.
@@ -14,6 +15,7 @@ use crate::svn::Item;
 pub struct Areas {
     pub info: Rect,
     pub files: Rect,
+    pub branches: Rect,
     pub log: Rect,
     pub main: Rect,
     /// The command log under the main pane; empty while it is hidden.
@@ -39,15 +41,17 @@ pub fn layout(area: Rect, show_commands: bool) -> Areas {
     } else {
         (right, Rect::default())
     };
-    let [info, files, log] = Layout::vertical([
+    let [info, files, branches, log] = Layout::vertical([
         Constraint::Length(4),
-        Constraint::Percentage(50),
-        Constraint::Percentage(50),
+        Constraint::Fill(2),
+        Constraint::Fill(1),
+        Constraint::Fill(2),
     ])
     .areas(left);
     Areas {
         info,
         files,
+        branches,
         log,
         main,
         commands,
@@ -59,6 +63,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let areas = layout(frame.area(), app.show_commands);
     draw_info(frame, app, areas.info);
     draw_files(frame, app, areas.files);
+    draw_branches(frame, app, areas.branches);
     draw_log(frame, app, areas.log);
     draw_main(frame, app, areas.main);
     if app.show_commands {
@@ -210,16 +215,17 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
 }
 
 fn panel_block(app: &App, panel: Panel) -> Block<'static> {
-    let number = match panel {
+    let number: u8 = match panel {
         Panel::Info => 1,
         Panel::Files => 2,
-        Panel::Log => 3,
-        Panel::Commands => 4,
+        Panel::Branches => 3,
+        Panel::Log => 4,
+        Panel::Commands => 5,
     };
     let filter = match panel {
         Panel::Files => app.files_filter.as_str(),
         Panel::Log => app.log_filter.as_str(),
-        Panel::Info | Panel::Commands => "",
+        Panel::Info | Panel::Branches | Panel::Commands => "",
     };
     let typing = app.filtering && app.focus == panel;
     let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
@@ -244,12 +250,37 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         (false, false) => format!(" [{number}] {name} /{filter} "),
         (true, false) => format!(" [{number}] {name} "),
     };
-    let block = Block::bordered().title(title);
+    let block = if panel == Panel::Branches {
+        Block::bordered().title(branch_tabs(number, app.branch_tab))
+    } else {
+        Block::bordered().title(title)
+    };
     if app.focus == panel && !app.main_focused {
         block.border_style(focused_style())
     } else {
         block
     }
+}
+
+/// The title of the Branches panel: both tabs, the shown one highlighted.
+fn branch_tabs(number: u8, shown: BranchTab) -> Line<'static> {
+    let tab = |tab: BranchTab, name: &'static str| {
+        if tab == shown {
+            Span::styled(
+                name,
+                Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw(name)
+        }
+    };
+    Line::from(vec![
+        Span::raw(format!(" [{number}] ")),
+        tab(BranchTab::Branches, "Branches"),
+        Span::raw(" - "),
+        tab(BranchTab::Tags, "Tags"),
+        Span::raw(" "),
+    ])
 }
 
 fn focused_style() -> Style {
@@ -316,6 +347,32 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
         .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Files))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+/// The branches or tags of the project, or why there are none.
+fn draw_branches(frame: &mut Frame, app: &App, area: Rect) {
+    let note = |text: String| {
+        vec![ListItem::new(Line::styled(
+            text,
+            Style::new().fg(Color::Gray),
+        ))]
+    };
+    let names = app.branch_names();
+    let items: Vec<ListItem> = match (&app.branch_root, app.branch_lists.of(app.branch_tab)) {
+        (None, _) if app.info.is_some() => note("No trunk/branches/tags layout.".to_string()),
+        (None, _) => Vec::new(),
+        _ if app.branches_loading() => note("loading…".to_string()),
+        (_, Err(e)) => note(e.lines().next().unwrap_or_default().to_string()),
+        (_, Ok(_)) => names.iter().map(|n| ListItem::new(n.clone())).collect(),
+    };
+    let selected = (!names.is_empty()).then_some(app.branch_selected);
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.branch_selected, inner_rows(area)))
+        .with_selected(selected);
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Branches))
         .highlight_style(selection_style());
     frame.render_stateful_widget(list, area, &mut state);
 }
@@ -500,7 +557,7 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("[1] Working copy"));
         assert!(screen.contains("[2] Files"));
-        assert!(screen.contains("[3] Log"));
+        assert!(screen.contains("[4] Log"));
         assert!(screen.contains("^/trunk"));
         assert!(screen.contains("URL:        file:///r/trunk"));
         assert!(screen.contains("C: cleanup"));
@@ -565,7 +622,8 @@ pub(crate) mod tests {
     fn the_layout_splits_left_column_and_main_pane() {
         let areas = layout(Rect::new(0, 0, 100, 30), true);
         assert_eq!(areas.info, Rect::new(0, 0, 35, 4));
-        assert_eq!(areas.files.y, 4);
+        assert_eq!(areas.files, Rect::new(0, 4, 35, 10));
+        assert_eq!(areas.branches, Rect::new(0, 14, 35, 5));
         assert_eq!(areas.log.bottom(), 29);
         assert_eq!(areas.main, Rect::new(35, 0, 65, 20));
         assert_eq!(areas.commands, Rect::new(35, 20, 65, 9));
@@ -580,7 +638,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.welcome();
         let screen = render(&app);
-        assert!(screen.contains("[4] Command log"));
+        assert!(screen.contains("[5] Command log"));
         assert!(screen.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
         assert!(screen.contains("Inspired by Jesse Duffield's lazygit"));
         assert!(screen.contains("State folder: none"));
@@ -592,7 +650,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(buffer[(38, error_row)].fg, Color::Red);
         app.show_commands = false;
-        assert!(!render(&app).contains("[4] Command log"));
+        assert!(!render(&app).contains("[5] Command log"));
     }
 
     #[test]
@@ -621,7 +679,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.log_filter = "needle".into();
         app.log_search = Some("needle".into());
-        assert!(render(&app).contains("[3] Log search: needle "));
+        assert!(render(&app).contains("[4] Log search: needle "));
         app.focus = Panel::Log;
         app.filtering = true;
         assert!(render(&app).contains("Enter: search the server"));
@@ -704,7 +762,7 @@ pub(crate) mod tests {
         });
         app.main = vec!["+added".into()];
         let screen = render(&app);
-        assert!(screen.contains("[3] Log r7"));
+        assert!(screen.contains("[4] Log r7"));
         assert!(screen.contains("A /trunk/new.txt"));
         assert!(screen.contains("D /trunk/old.txt"));
         assert!(screen.contains("t: undo  Esc: back"));
@@ -738,6 +796,29 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("Log message of r9"));
         assert!(screen.contains("Fix typo▏"));
+    }
+
+    #[test]
+    fn the_branches_panel_lists_the_shown_tab_or_says_why_it_is_empty() {
+        let mut app = app();
+        app.info = Some(crate::svn::Info {
+            url: "file:///r/x".into(),
+            relative_url: "^/x".into(),
+            root: "file:///r".into(),
+            uuid: String::new(),
+            revision: 1,
+        });
+        assert!(render(&app).contains("No trunk/branches/tags layout."));
+        app.branch_root = Some("file:///r".into());
+        app.branch_lists = crate::app::BranchLists {
+            branches: Ok(vec!["fix-login".into()]),
+            tags: Err("svn: E170000: URL 'file:///r/tags' doesn't exist".into()),
+        };
+        let screen = render(&app);
+        assert!(screen.contains("[3] Branches - Tags"));
+        assert!(screen.contains("fix-login"));
+        app.branch_tab = BranchTab::Tags;
+        assert!(render(&app).contains("E170000"));
     }
 
     #[test]
