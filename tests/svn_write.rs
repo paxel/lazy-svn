@@ -438,3 +438,23 @@ fn n_creates_a_branch_and_switches_but_a_tag_stays_put() {
     app.branch_tab = lazy_svn::branches::BranchTab::Tags;
     assert_eq!(app.branch_names(), ["2.0"]);
 }
+
+#[test]
+fn d_deletes_a_branch_on_the_server() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    with_branch(&f);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    read_branches(&mut app);
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('d'));
+    type_text(&mut app, "Remove fix");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    read_branches(&mut app);
+    assert!(app.branch_names().is_empty());
+}

@@ -207,6 +207,17 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::DeleteBranch { name, message, .. } => {
+            let lines = vec![
+                Line::from(format!("Delete branches/{name} on the server.")),
+                Line::raw(""),
+                Line::from(format!("Log message: {message}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Delete branch ")
+                .border_style(Style::new().fg(Color::Red));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Confirm { question, .. } => {
             let lines = vec![
                 Line::from(question.clone()),

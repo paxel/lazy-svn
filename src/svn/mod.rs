@@ -215,6 +215,11 @@ impl Svn {
         self.run(&["copy", "-m", message, "--", from, to])
     }
 
+    /// Deletes `url` on the server, as one commit with `message`.
+    pub fn delete_url(&self, url: &str, message: &str) -> Result<String> {
+        self.run(&["delete", "-m", message, "--", url])
+    }
+
     /// The folders directly under `url`, such as the branches of a project.
     pub fn list_folders(&self, url: &str) -> Result<Vec<String>> {
         Ok(crate::branches::folders(&self.run(&["list", "--", url])?))

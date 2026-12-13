@@ -141,6 +141,12 @@ pub enum Popup {
         /// Copy `selected` instead of HEAD.
         from_selected: bool,
     },
+    /// The log message for deleting a branch on the server.
+    DeleteBranch {
+        name: String,
+        url: String,
+        message: String,
+    },
     /// Asks before a change: `y` runs it, any other key cancels.
     Confirm { question: String, action: Pending },
     /// Asks before `svn revert` throws local changes away.
@@ -695,6 +701,38 @@ impl App {
             result = self.svn.switch(&to);
         }
         self.after_change(result);
+    }
+
+    /// Asks for the log message of deleting the selected branch. Tags are never deleted,
+    /// nor the branch the working copy is on.
+    fn ask_delete_branch(&mut self) {
+        if self.branch_tab == BranchTab::Tags {
+            self.message = Some("Tags cannot be deleted from lazysvn.".to_string());
+            return;
+        }
+        let Some(url) = self.selected_branch_url() else {
+            return;
+        };
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        let on_it = self
+            .info
+            .as_ref()
+            .is_some_and(|i| i.url == url || i.url.starts_with(&format!("{url}/")));
+        if on_it {
+            self.message = Some(format!(
+                "The working copy is on branches/{name}: switch away from it first."
+            ));
+            return;
+        }
+        self.popup = Some(Popup::DeleteBranch {
+            name,
+            url,
+            message: String::new(),
+        });
     }
 
     /// Shows the other tab of the Branches panel.
@@ -1448,6 +1486,22 @@ impl App {
                     from_selected,
                 });
             }
+            Popup::DeleteBranch {
+                name,
+                url,
+                mut message,
+            } => match type_into(&mut message, key) {
+                Typed::Esc => {}
+                Typed::Enter if message.trim().is_empty() => {
+                    self.message = Some("Type a log message first.".to_string());
+                    self.popup = Some(Popup::DeleteBranch { name, url, message });
+                }
+                Typed::Enter => {
+                    let result = self.svn.delete_url(&url, &message);
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::DeleteBranch { name, url, message }),
+            },
             Popup::Confirm { action, .. } => {
                 if key.code == KeyCode::Char('y') {
                     self.run_pending(action);
@@ -1812,6 +1866,7 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') if self.focus == Panel::Branches => self.ask_switch_branch(),
             KeyCode::Char('n') => self.ask_new_copy(),
+            KeyCode::Char('d') if self.focus == Panel::Branches => self.ask_delete_branch(),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
             KeyCode::Char('A') => self.toggle_all_files(),
@@ -2055,6 +2110,7 @@ impl App {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::DeleteBranch { .. }) => return "Enter: delete the branch  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
             Some(Popup::Switch { .. }) => {
                 return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
@@ -2086,7 +2142,9 @@ impl App {
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  Tab/1-5: panel  r: reload  @: command log"
             }
-            Panel::Branches => "[/]: branches/tags  j/k: select  Enter: log  Space: switch  n: new",
+            Panel::Branches => {
+                "[/]: branches/tags  j/k: select  Enter: log  Space: switch  n: new  d: delete"
+            }
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
@@ -3514,6 +3572,39 @@ pub(crate) mod tests {
         assert!(app.command_lines().iter().any(|l| l.ends_with(
             "copy -m m -- file:///nonexistent/trunk@7 file:///nonexistent/branches/new"
         )));
+    }
+
+    #[test]
+    fn d_deletes_only_a_branch_the_working_copy_is_not_on() {
+        let mut app = with_branches();
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::DeleteBranch {
+                name: "fix".into(),
+                url: "file:///nonexistent/branches/fix".into(),
+                message: String::new()
+            })
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a log message first."));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+        if let Some(info) = &mut app.info {
+            info.url = "file:///nonexistent/branches/fix/src".into();
+        }
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(app.popup, None);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("The working copy is on branches/fix: switch away from it first.")
+        );
+        app.handle_key(key(KeyCode::Char(']')));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Tags cannot be deleted from lazysvn.")
+        );
     }
 
     #[test]
