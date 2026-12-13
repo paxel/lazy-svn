@@ -2483,7 +2483,7 @@ impl App {
             return;
         };
         let paths: Vec<String> = self.marks.iter().cloned().collect();
-        let patch = match self.svn.diff_git(&paths) {
+        let patch = match self.svn.diff_patch(&paths) {
             Ok(patch) if patch.trim().is_empty() => {
                 self.message = Some("No local changes to stash.".to_string());
                 return;
@@ -2543,9 +2543,11 @@ impl App {
         };
         let file = shelf.file.display().to_string();
         let result = self.svn.patch(&file, false);
-        let partial = result
-            .as_ref()
-            .is_ok_and(|out| out.contains("rejected") || out.contains("Skipped"));
+        let partial = result.as_ref().is_ok_and(|out| {
+            ["rejected", "Skipped", "Summary of conflicts"]
+                .iter()
+                .any(|word| out.contains(word))
+        });
         let applied = result.is_ok();
         self.after_change(result);
         if partial {
@@ -2610,7 +2612,7 @@ impl App {
     /// Writes the changes of the marked files, or all local changes, to `path` as a patch.
     fn write_patch(&mut self, path: &str) {
         let paths: Vec<String> = self.marks.iter().cloned().collect();
-        let diff = match self.svn.diff_git(&paths) {
+        let diff = match self.svn.diff_patch(&paths) {
             Ok(diff) => diff,
             Err(e) => {
                 self.message = Some(e.to_string());
@@ -3683,12 +3685,12 @@ pub(crate) mod tests {
         let mut app = app();
         many_files(&mut app, 30);
         app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30), true);
-        // The Files panel is 10 rows high: 8 inside the border, half of it 4.
+        // The Files panel is 8 rows high: 6 inside the border, half of it 3.
         app.handle_key(ctrl('d'));
-        assert_eq!(app.file_selected, 4);
+        assert_eq!(app.file_selected, 3);
         app.handle_key(ctrl('d'));
         app.handle_key(ctrl('u'));
-        assert_eq!(app.file_selected, 4);
+        assert_eq!(app.file_selected, 3);
         assert!(app.marks.is_empty());
         assert!(!app.quit);
     }
@@ -4095,8 +4097,8 @@ pub(crate) mod tests {
         app.handle_mouse(click(3, 4));
         app.handle_mouse(click(3, 9));
         assert_eq!(app.file_selected, 2);
-        // The Log panel starts at row 19; its third revision is drawn on row 22.
-        app.handle_mouse(click(3, 22));
+        // The Log panel starts at row 16; its third revision is drawn on row 19.
+        app.handle_mouse(click(3, 19));
         assert_eq!(app.focus, Panel::Log);
         assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1));
         app.handle_mouse(click(3, 1));
@@ -4113,13 +4115,13 @@ pub(crate) mod tests {
         screen(&mut app);
         many_files(&mut app, 30);
         app.handle_key(key(KeyCode::Char('G')));
-        // 8 rows shown, the last one selected: the list shows f22 to f29.
+        // 6 rows shown, the last one selected: the list shows f24 to f29.
         assert_eq!(
             list_offset(app.file_selected, inner_rows(app.areas.files)),
-            22
+            24
         );
         app.handle_mouse(click(3, 5));
-        assert_eq!(app.file_selected, 22);
+        assert_eq!(app.file_selected, 24);
     }
 
     #[test]

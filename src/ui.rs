@@ -933,7 +933,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.welcome();
         let screen = render(&app);
-        assert!(screen.contains("[5] Command log"));
+        assert!(screen.contains("[6] Command log"));
         assert!(screen.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
         assert!(screen.contains("Inspired by Jesse Duffield's lazygit"));
         assert!(screen.contains("State folder: none"));
