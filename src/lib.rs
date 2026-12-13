@@ -11,4 +11,5 @@ pub mod merge_tool;
 pub mod recent;
 pub mod stash;
 pub mod svn;
+pub mod theme;
 pub mod ui;

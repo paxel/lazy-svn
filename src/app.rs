@@ -457,6 +457,8 @@ pub struct App {
     pub config_warnings: Vec<String>,
     /// The key of each action: the defaults, or what `config.toml` binds.
     pub keymap: crate::keys::Keymap,
+    /// The colour of each role: the defaults, or what `config.toml` sets.
+    pub theme: crate::theme::Theme,
     /// The stored log of the working copy's repository and path.
     log_store: Option<LogStore>,
     /// The last page was shorter than a full one: there is no older history.
@@ -523,6 +525,7 @@ impl App {
             config_dir: None,
             config_warnings: Vec::new(),
             keymap: crate::keys::Keymap::default(),
+            theme: crate::theme::Theme::default(),
             log_store: None,
             log_done: false,
             main: Vec::new(),
@@ -548,6 +551,9 @@ impl App {
         let (keymap, key_warnings) = crate::keys::Keymap::from_table(&config.keys);
         self.keymap = keymap;
         warnings.extend(key_warnings);
+        let (theme, theme_warnings) = crate::theme::Theme::from_table(&config.theme);
+        self.theme = theme;
+        warnings.extend(theme_warnings);
         self.config_warnings = warnings;
     }
 
@@ -4809,6 +4815,14 @@ pub(crate) mod tests {
             app.config_warnings,
             ["keys.quit: x is already the key of revert; the default stays"]
         );
+        std::fs::write(
+            config.path().join("config.toml"),
+            "[keys]\ncommit = \"ctrl-k\"\n[theme]\nerror = \"#00ff00\"\nhints = \"nope\"\n",
+        )
+        .unwrap();
+        app.load_config();
+        assert_eq!(app.theme.error, ratatui::style::Color::Rgb(0, 255, 0));
+        assert_eq!(app.config_warnings, ["theme.hints: \"nope\" is no colour"]);
         app.handle_key(key(KeyCode::Char('c')));
         assert_eq!(app.popup, None);
         app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
