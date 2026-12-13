@@ -180,3 +180,42 @@ fn m_renames_a_versioned_file_with_svn_move() {
     let added = app.files.iter().find(|f| f.path == "new.txt").unwrap();
     assert_eq!(added.item, lazy_svn::svn::Item::Added);
 }
+
+#[test]
+fn i_adds_a_pattern_to_the_folders_svn_ignore() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.log", "x\n");
+    f.write("b.log", "x\n");
+    f.write("keep.txt", "x\n");
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    select(&mut app, "a.log");
+    press(&mut app, KeyCode::Char('i'));
+    for _ in 0.."a.log".len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    type_text(&mut app, "*.log");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    let paths: Vec<&str> = app.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"keep.txt"));
+    assert!(!paths.contains(&"a.log"));
+    assert!(!paths.contains(&"b.log"));
+    // A second pattern keeps the first one.
+    select(&mut app, "keep.txt");
+    press(&mut app, KeyCode::Char('i'));
+    press(&mut app, KeyCode::Enter);
+    let output = std::process::Command::new("svn")
+        .args(["propget", "svn:ignore", "."])
+        .current_dir(&f.wc)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "*.log\nkeep.txt"
+    );
+}

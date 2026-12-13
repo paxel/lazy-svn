@@ -130,6 +130,17 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Ignore { folder, pattern } => {
+            let lines = vec![
+                Line::from(format!("Add to the svn:ignore of {folder}:")),
+                Line::raw(""),
+                Line::from(format!("{pattern}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Ignore ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Rename { from, to } => {
             let lines = vec![
                 Line::from(format!("From: {from}")),

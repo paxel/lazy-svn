@@ -84,6 +84,8 @@ pub enum Popup {
     ConfirmRevert { paths: Vec<String> },
     /// How to resolve the conflict of one file.
     Resolve { path: String },
+    /// The name or pattern added to the `svn:ignore` of `folder`.
+    Ignore { folder: String, pattern: String },
     /// The new path of a file being renamed or moved.
     Rename { from: String, to: String },
     /// Picks a recent working copy, or takes a typed path, to switch to.
@@ -845,6 +847,23 @@ impl App {
                 selected,
                 path,
             } => self.handle_switch_key(entries, selected, path, key),
+            Popup::Ignore {
+                folder,
+                mut pattern,
+            } => match type_into(&mut pattern, key) {
+                Typed::Esc => {}
+                Typed::Enter if pattern.trim().is_empty() || pattern.contains('/') => {
+                    self.message = Some(
+                        "Type a name or pattern without /; it applies to the file's folder.".into(),
+                    );
+                    self.popup = Some(Popup::Ignore { folder, pattern });
+                }
+                Typed::Enter => {
+                    let result = self.svn.ignore(&folder, pattern.trim());
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::Ignore { folder, pattern }),
+            },
             Popup::Rename { from, mut to } => match type_into(&mut to, key) {
                 Typed::Esc => {}
                 Typed::Enter if to.trim().is_empty() || to.trim() == from => {
@@ -936,6 +955,26 @@ impl App {
         }
     }
 
+    /// Opens the ignore popup with the selected file's name filled in.
+    fn ask_ignore(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let Some(file) = self.selected_file() else {
+            return;
+        };
+        let path = std::path::Path::new(&file.path);
+        let pattern = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let folder = match path.parent().map(|p| p.to_string_lossy().into_owned()) {
+            Some(parent) if !parent.is_empty() => parent,
+            _ => ".".to_string(),
+        };
+        self.popup = Some(Popup::Ignore { folder, pattern });
+    }
+
     /// Opens the rename popup with the selected file's path filled in.
     fn ask_rename(&mut self) {
         if self.focus != Panel::Files {
@@ -1023,6 +1062,7 @@ impl App {
             KeyCode::Char('a') => self.on_targets(Svn::add),
             KeyCode::Char('A') => self.toggle_all_files(),
             KeyCode::Char('m') => self.ask_rename(),
+            KeyCode::Char('i') => self.ask_ignore(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
@@ -1222,6 +1262,7 @@ impl App {
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
             Some(Popup::Switch { .. }) => {
                 return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
             }
@@ -1241,7 +1282,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  m: move  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  m: move  i: ignore  R: resolve  A: all files  /: filter"
             }
             Panel::Log => {
                 "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
@@ -2248,6 +2289,35 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('3')));
         app.handle_key(key(KeyCode::Char('m')));
         assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn i_opens_the_ignore_popup_with_the_name_and_its_folder() {
+        let mut app = app();
+        app.files = vec![FileStatus {
+            path: "build/out.log".into(),
+            item: Item::Unversioned,
+        }];
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Ignore {
+                folder: "build".into(),
+                pattern: "out.log".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            app.message
+                .as_deref()
+                .is_some_and(|m| m.contains("without /"))
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+        app.files[0].path = "top.log".into();
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(matches!(&app.popup, Some(Popup::Ignore { folder, .. }) if folder == "."));
     }
 
     #[test]

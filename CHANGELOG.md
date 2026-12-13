@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Enter on the working copy panel opens a list of recently opened working copies, newest first, and a line to type any path; lazysvn switches to the one chosen (the list is kept in the state folder, `~/.local/state/lazysvn` on Linux) ([lsvn-1022](https://github.com/paxel/lazy-svn/issues/25)).
 - `A` in the Files panel switches between the changes and every file of the working copy, read locally with `svn status -v`; unchanged files show their content ([lsvn-1024](https://github.com/paxel/lazy-svn/issues/27)).
 - `m` in the Files panel renames or moves the selected file with `svn move`, from a popup with its path filled in ([lsvn-1025](https://github.com/paxel/lazy-svn/issues/28)).
+- `i` in the Files panel adds the selected file to its folder's `svn:ignore`, from a popup with the name filled in that can be edited into a pattern such as `*.log` ([lsvn-1026](https://github.com/paxel/lazy-svn/issues/29)).
 
 ---
 

@@ -60,6 +60,9 @@ impl SvnError {
     }
 }
 
+/// svn's warning for a property that is not set.
+const NO_PROPERTY: &str = "W200017";
+
 /// svn's error for a path that did not exist in the revision asked for.
 const NO_LOCATION: &str = "E195012";
 
@@ -268,6 +271,26 @@ impl Svn {
     /// Renames or moves the versioned path `from` to `to`, keeping its history.
     pub fn rename(&self, from: &str, to: &str) -> Result<String> {
         self.run(&["move", "--", from, to])
+    }
+
+    /// Adds `pattern` as a line of `folder`'s `svn:ignore`, unless it is there already.
+    pub fn ignore(&self, folder: &str, pattern: &str) -> Result<String> {
+        let current = match self.run(&["propget", "svn:ignore", "--", folder]) {
+            Ok(text) => text,
+            Err(SvnError::Failed { stderr, .. }) if stderr.contains(NO_PROPERTY) => String::new(),
+            Err(e) => return Err(e),
+        };
+        let mut lines: Vec<&str> = current
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.contains(&pattern) {
+            return Ok(String::new());
+        }
+        lines.push(pattern);
+        let value = lines.join("\n");
+        self.run(&["propset", "svn:ignore", &value, "--", folder])
     }
 
     /// Undoes the local changes of `paths`, including everything below a directory.
