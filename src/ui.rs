@@ -94,6 +94,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
         .areas(area);
     frame.render_widget(Clear, area);
     match popup {
+        Popup::Help => draw_help(frame, app),
         Popup::Resolve { path } => {
             let lines = vec![
                 Line::from(format!("Conflict in {path}")),
@@ -681,6 +682,41 @@ fn draw_browse(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The branches or tags of the project, or why there are none.
+/// Every action and its key in effect, in columns over most of the screen.
+fn draw_help(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let [area] = Layout::horizontal([Constraint::Length(area.width.saturating_sub(4))])
+        .flex(ratatui::layout::Flex::Center)
+        .areas(area);
+    let [area] = Layout::vertical([Constraint::Length(area.height.saturating_sub(2))])
+        .flex(ratatui::layout::Flex::Center)
+        .areas(area);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" Keys (config.toml [keys]) ")
+        .border_style(Style::new().fg(Color::Green));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let bindings = app.keymap.bindings();
+    let rows = usize::from(inner.height.max(1));
+    let columns = bindings.len().div_ceil(rows).max(1);
+    let width = u32::try_from(columns).unwrap_or(1);
+    let constraints = vec![Constraint::Ratio(1, width); columns];
+    let areas = Layout::horizontal(constraints).split(inner);
+    for (chunk, column) in bindings.chunks(rows).zip(areas.iter()) {
+        let lines: Vec<Line> = chunk
+            .iter()
+            .map(|(name, key)| {
+                Line::from(vec![
+                    Span::styled(format!("{key:>9} "), Style::new().fg(Color::Cyan)),
+                    Span::raw(*name),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), *column);
+    }
+}
+
 fn draw_stash(frame: &mut Frame, app: &App, area: Rect) {
     let items: Vec<ListItem> = if app.stashes.is_empty() {
         vec![ListItem::new(Line::styled(
@@ -886,7 +922,7 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     let line = match &app.message {
         Some(message) => Line::from(Span::styled(message.clone(), Style::new().fg(Color::Red))),
-        None => Line::from(Span::styled(app.key_help(), Style::new().fg(Color::Cyan))),
+        None => Line::from(Span::styled(app.key_hints(), Style::new().fg(Color::Cyan))),
     };
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -1140,6 +1176,18 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("Lock 2 files in the repository."));
         assert!(screen.contains("Comment: mine▏"));
+    }
+
+    #[test]
+    fn the_help_lists_every_action_with_its_key() {
+        let mut app = app();
+        let keys = [("commit".to_string(), "ctrl-k".to_string())].into();
+        app.keymap = crate::keys::Keymap::from_table(&keys).0;
+        app.popup = Some(Popup::Help);
+        let screen = render(&app);
+        assert!(screen.contains("Ctrl-k commit"));
+        assert!(screen.contains("q quit"));
+        assert!(screen.contains("o checkout"));
     }
 
     #[test]

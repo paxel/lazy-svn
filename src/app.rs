@@ -243,6 +243,8 @@ pub enum Popup {
         write: bool,
         path: String,
     },
+    /// Every action and the key it is bound to.
+    Help,
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
         entries: Vec<std::path::PathBuf>,
@@ -453,6 +455,8 @@ pub struct App {
     pub config_dir: Option<std::path::PathBuf>,
     /// What was wrong in `config.toml`, for the command log.
     pub config_warnings: Vec<String>,
+    /// The key of each action: the defaults, or what `config.toml` binds.
+    pub keymap: crate::keys::Keymap,
     /// The stored log of the working copy's repository and path.
     log_store: Option<LogStore>,
     /// The last page was shorter than a full one: there is no older history.
@@ -518,6 +522,7 @@ impl App {
             state_dir: None,
             config_dir: None,
             config_warnings: Vec::new(),
+            keymap: crate::keys::Keymap::default(),
             log_store: None,
             log_done: false,
             main: Vec::new(),
@@ -539,7 +544,10 @@ impl App {
         let Some(dir) = &self.config_dir else {
             return;
         };
-        let (_config, warnings) = crate::config::load(dir);
+        let (config, mut warnings) = crate::config::load(dir);
+        let (keymap, key_warnings) = crate::keys::Keymap::from_table(&config.keys);
+        self.keymap = keymap;
+        warnings.extend(key_warnings);
         self.config_warnings = warnings;
     }
 
@@ -2282,6 +2290,8 @@ impl App {
 
     fn handle_popup_key(&mut self, popup: Popup, key: KeyEvent) {
         match popup {
+            // Any key closes the help.
+            Popup::Help => {}
             Popup::Commit {
                 mut message,
                 changelist,
@@ -3160,6 +3170,14 @@ impl App {
             self.handle_filter_key(key);
             return;
         }
+        // Outside popups and filters every key goes through the keymap.
+        let Some(key) = self.keymap.translate(key) else {
+            return;
+        };
+        if key.code == KeyCode::Char('?') {
+            self.popup = Some(Popup::Help);
+            return;
+        }
         if self.main_focused && self.handle_main_key(key) {
             return;
         }
@@ -3438,7 +3456,12 @@ impl App {
         }
     }
 
-    /// The keys of the focused panel, for the status line.
+    /// The keys of the focused panel with the keys in effect, for the status line.
+    pub fn key_hints(&self) -> String {
+        self.keymap.hints(self.key_help())
+    }
+
+    /// The keys of the focused panel, for the status line, with the default keys.
     pub fn key_help(&self) -> &'static str {
         match self.popup {
             Some(Popup::Changelist { .. }) => {
@@ -3456,6 +3479,7 @@ impl App {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::Help) => return "any key: close",
             Some(Popup::Lock { .. }) => return "type a comment  Enter: lock  Esc: cancel",
             Some(Popup::Stash { .. }) => return "type a name  Enter: stash and revert  Esc: cancel",
             Some(Popup::Patch { write: true, .. }) => return "Enter: write the patch  Esc: cancel",
@@ -3509,7 +3533,7 @@ impl App {
                 "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
             }
             Panel::Info => {
-                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-6: panel  r: reload"
+                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-6: panel  r: reload  ?: all keys"
             }
             Panel::Branches if self.browsing => {
                 "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out  I: import  p: properties"
@@ -4768,6 +4792,34 @@ pub(crate) mod tests {
                 .iter()
                 .any(|l| l.ends_with("unlock -- a"))
         );
+    }
+
+    #[test]
+    fn keys_from_config_toml_take_over_and_question_mark_lists_them() {
+        let mut app = app();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("config.toml"),
+            "[keys]\ncommit = \"ctrl-k\"\nquit = \"x\"\n",
+        )
+        .unwrap();
+        app.config_dir = Some(config.path().to_path_buf());
+        app.load_config();
+        assert_eq!(
+            app.config_warnings,
+            ["keys.quit: x is already the key of revert; the default stays"]
+        );
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(app.popup, None);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert!(matches!(app.popup, Some(Popup::Commit { .. })));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.key_hints().contains("Ctrl-k: commit"));
+        app.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(app.popup, Some(Popup::Help));
+        app.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(app.popup, None);
+        assert!(!app.quit);
     }
 
     #[test]

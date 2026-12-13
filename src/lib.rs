@@ -6,6 +6,7 @@ pub mod browse;
 pub mod cache;
 pub mod config;
 pub mod external;
+pub mod keys;
 pub mod merge_tool;
 pub mod recent;
 pub mod stash;
