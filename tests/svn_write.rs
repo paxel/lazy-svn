@@ -660,3 +660,31 @@ fn a_merge_into_mixed_revisions_offers_an_update_first() {
         app.svn.revisions().unwrap().into_iter().collect();
     assert_eq!(revisions.len(), 1);
 }
+
+#[test]
+fn shift_m_on_a_branch_merges_all_of_it_after_naming_the_count() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let root = with_branch(&f);
+    commit_on_fix(&f, &root, "one.txt", "1\n", "One");
+    commit_on_fix(&f, &root, "two.txt", "2\n", "Two");
+    f.svn(&["update", "-q"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    read_branches(&mut app);
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('M'));
+    let Some(lazy_svn::app::Popup::Confirm { question, .. }) = &app.popup else {
+        panic!("no confirmation: {:?}", app.message);
+    };
+    assert_eq!(
+        question,
+        "Merge branches/fix into the working copy? 2 revisions come in."
+    );
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert!(f.wc.join("one.txt").exists() && f.wc.join("two.txt").exists());
+}

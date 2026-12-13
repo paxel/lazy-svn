@@ -228,6 +228,11 @@ impl Svn {
             .collect())
     }
 
+    /// Merges every change of `source` not merged yet: svn's automatic merge.
+    pub fn merge(&self, source: &str) -> Result<String> {
+        self.run(&["merge", "--", source, "."])
+    }
+
     /// Merges the changes of `revisions` of `source` into the working copy.
     pub fn merge_revisions(&self, source: &str, revisions: &[u64]) -> Result<String> {
         let list: Vec<String> = revisions.iter().map(u64::to_string).collect();

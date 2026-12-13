@@ -108,6 +108,8 @@ impl Panel {
 pub enum Pending {
     /// `svn update -r revision path`.
     UpdateTo { revision: u64, path: String },
+    /// `svn merge source`: every change of a branch not merged yet.
+    MergeBranch { source: String },
     /// `svn update`, offered before a merge into a mixed-revision working copy.
     Update,
     /// `svn switch url`: the working copy moves to another branch or tag.
@@ -858,6 +860,43 @@ impl App {
         {
             self.log_marks.insert(revision);
         }
+    }
+
+    /// Asks before merging the selected branch, naming how many revisions come in.
+    fn ask_merge_branch(&mut self) {
+        let Some(source) = self.selected_branch_target() else {
+            return;
+        };
+        if self.merge_blocked() {
+            return;
+        }
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        let count = match self.svn.eligible(&source) {
+            Ok(revisions) => revisions.len(),
+            Err(e) => {
+                self.message = Some(e.to_string());
+                return;
+            }
+        };
+        if count == 0 {
+            self.message = Some(format!(
+                "{}/{name} has nothing left to merge.",
+                self.branch_tab.folder()
+            ));
+            return;
+        }
+        let revisions = if count == 1 { "revision" } else { "revisions" };
+        self.popup = Some(Popup::Confirm {
+            question: format!(
+                "Merge {}/{name} into the working copy? {count} {revisions} come in.",
+                self.branch_tab.folder()
+            ),
+            action: Pending::MergeBranch { source },
+        });
     }
 
     /// Merges the marked revisions of the open branch's log, or the selected one.
@@ -1813,6 +1852,7 @@ impl App {
             Pending::UpdateTo { revision, path } => self.svn.update_to(*revision, path),
             Pending::Switch { url } => self.svn.switch(url),
             Pending::Update => self.svn.update(),
+            Pending::MergeBranch { source } => self.svn.merge(source),
             Pending::Undo {
                 revision,
                 source,
@@ -2008,6 +2048,7 @@ impl App {
             KeyCode::Char('M') if self.focus == Panel::Log && self.log_paths.is_none() => {
                 self.merge_selected_revisions()
             }
+            KeyCode::Char('M') if self.focus == Panel::Branches => self.ask_merge_branch(),
             KeyCode::Char('n') => self.ask_new_copy(),
             KeyCode::Char('d') if self.focus == Panel::Branches => self.ask_delete_branch(),
             KeyCode::Char(' ') => self.toggle_mark(),
@@ -2291,7 +2332,7 @@ impl App {
                 "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
             }
             Panel::Branches => {
-                "[/]: branches/tags  j/k: select  Enter: log  Space: switch  n: new  d: delete"
+                "[/]: branches/tags  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
             }
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
@@ -3822,6 +3863,21 @@ pub(crate) mod tests {
         );
         app.handle_key(key(KeyCode::Esc));
         assert!(app.log_marks.is_empty());
+    }
+
+    #[test]
+    fn shift_m_on_a_branch_checks_the_working_copy_before_counting() {
+        let mut app = with_branches();
+        app.files = vec![FileStatus {
+            path: "a".into(),
+            item: Item::Added,
+        }];
+        app.handle_key(key(KeyCode::Char('M')));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Commit or revert the local changes before merging.")
+        );
+        assert!(!app.command_lines().iter().any(|l| l.contains("mergeinfo")));
     }
 
     #[test]
