@@ -84,6 +84,8 @@ pub enum Popup {
     ConfirmRevert { paths: Vec<String> },
     /// How to resolve the conflict of one file.
     Resolve { path: String },
+    /// The new path of a file being renamed or moved.
+    Rename { from: String, to: String },
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
         entries: Vec<std::path::PathBuf>,
@@ -114,6 +116,27 @@ pub fn editor_command(editor: Option<String>, visual: Option<String>) -> Vec<Str
     } else {
         words
     }
+}
+
+/// What a key did to a one-line text being typed.
+enum Typed {
+    Enter,
+    Esc,
+    Edited,
+}
+
+/// Types `key` into `text`: characters are added, Backspace removes the last one.
+fn type_into(text: &mut String, key: KeyEvent) -> Typed {
+    match key.code {
+        KeyCode::Enter => return Typed::Enter,
+        KeyCode::Esc => return Typed::Esc,
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(c) => text.push(c),
+        _ => {}
+    }
+    Typed::Edited
 }
 
 /// Whether a revision's message, author or number (`r123`) contains `needle`,
@@ -822,6 +845,18 @@ impl App {
                 selected,
                 path,
             } => self.handle_switch_key(entries, selected, path, key),
+            Popup::Rename { from, mut to } => match type_into(&mut to, key) {
+                Typed::Esc => {}
+                Typed::Enter if to.trim().is_empty() || to.trim() == from => {
+                    self.message = Some("Type a new path first.".into());
+                    self.popup = Some(Popup::Rename { from, to });
+                }
+                Typed::Enter => {
+                    let result = self.svn.rename(&from, to.trim());
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::Rename { from, to }),
+            },
             Popup::ConfirmRevert { paths } => {
                 if key.code == KeyCode::Char('y') {
                     let result = self.svn.revert(&paths);
@@ -901,6 +936,19 @@ impl App {
         }
     }
 
+    /// Opens the rename popup with the selected file's path filled in.
+    fn ask_rename(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        if let Some(file) = self.selected_file() {
+            self.popup = Some(Popup::Rename {
+                from: file.path.clone(),
+                to: file.path.clone(),
+            });
+        }
+    }
+
     fn ask_resolve(&mut self) {
         if self.focus != Panel::Files {
             return;
@@ -974,6 +1022,7 @@ impl App {
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
             KeyCode::Char('A') => self.toggle_all_files(),
+            KeyCode::Char('m') => self.ask_rename(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
@@ -1172,6 +1221,7 @@ impl App {
                 return "Enter: commit  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
+            Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
             Some(Popup::Switch { .. }) => {
                 return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
             }
@@ -1191,7 +1241,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  m: move  R: resolve  A: all files  /: filter"
             }
             Panel::Log => {
                 "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
@@ -2172,6 +2222,32 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('3')));
         app.handle_key(key(KeyCode::Char('A')));
         assert!(!app.all_files);
+    }
+
+    #[test]
+    fn m_opens_the_rename_popup_with_the_path_filled_in() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Rename {
+                from: "b".into(),
+                to: "b".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a new path first."));
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.quit);
+        assert!(matches!(&app.popup, Some(Popup::Rename { to, .. }) if to == "q"));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.popup, None);
     }
 
     #[test]

@@ -265,6 +265,11 @@ impl Svn {
         self.run(&with_paths(&["delete", "--"], paths))
     }
 
+    /// Renames or moves the versioned path `from` to `to`, keeping its history.
+    pub fn rename(&self, from: &str, to: &str) -> Result<String> {
+        self.run(&["move", "--", from, to])
+    }
+
     /// Undoes the local changes of `paths`, including everything below a directory.
     pub fn revert(&self, paths: &[String]) -> Result<String> {
         self.run(&with_paths(&["revert", "--depth", "infinity", "--"], paths))

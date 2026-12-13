@@ -130,6 +130,17 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Rename { from, to } => {
+            let lines = vec![
+                Line::from(format!("From: {from}")),
+                Line::raw(""),
+                Line::from(format!("To:   {to}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Rename or move ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::ConfirmRevert { paths } => {
             let mut lines = vec![
                 Line::from("Throw away the local changes of:"),

@@ -153,3 +153,30 @@ fn resolves_a_conflict_by_taking_theirs() {
     );
     assert!(app.files.iter().all(|f| f.item.letter() != 'C'));
 }
+
+#[test]
+fn m_renames_a_versioned_file_with_svn_move() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("old.txt", "o\n");
+    f.svn(&["add", "-q", "old.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add old"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "old.txt");
+    press(&mut app, KeyCode::Char('m'));
+    for _ in 0.."old.txt".len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    type_text(&mut app, "new.txt");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert!(f.wc.join("new.txt").exists());
+    assert!(!f.wc.join("old.txt").exists());
+    let added = app.files.iter().find(|f| f.path == "new.txt").unwrap();
+    assert_eq!(added.item, lazy_svn::svn::Item::Added);
+}
