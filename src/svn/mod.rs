@@ -203,6 +203,12 @@ impl Svn {
         }
     }
 
+    /// Points the working copy at `url`, another branch or tag of the same project. Local
+    /// changes go along.
+    pub fn switch(&self, url: &str) -> Result<String> {
+        self.run(&["switch", "--", url, "."])
+    }
+
     /// The folders directly under `url`, such as the branches of a project.
     pub fn list_folders(&self, url: &str) -> Result<Vec<String>> {
         Ok(crate::branches::folders(&self.run(&["list", "--", url])?))

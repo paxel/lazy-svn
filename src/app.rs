@@ -105,6 +105,8 @@ impl Panel {
 pub enum Pending {
     /// `svn update -r revision path`.
     UpdateTo { revision: u64, path: String },
+    /// `svn switch url`: the working copy moves to another branch or tag.
+    Switch { url: String },
     /// `svn merge -c -revision source target`: takes a revision's changes back.
     Undo {
         revision: u64,
@@ -608,6 +610,38 @@ impl App {
         let root = self.branch_root.as_ref()?;
         let name = self.branch_names().get(self.branch_selected)?;
         Some(crate::branches::url_of(root, self.branch_tab, name))
+    }
+
+    /// How many files have local changes; unversioned files do not count.
+    fn local_changes(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| !matches!(f.item, Item::Normal | Item::Unversioned))
+            .count()
+    }
+
+    /// Asks before switching the working copy to the selected branch or tag.
+    fn ask_switch_branch(&mut self) {
+        let Some(url) = self.selected_branch_url() else {
+            return;
+        };
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        let along = match self.local_changes() {
+            0 => "No local changes.".to_string(),
+            1 => "1 local change goes along.".to_string(),
+            n => format!("{n} local changes go along."),
+        };
+        self.popup = Some(Popup::Confirm {
+            question: format!(
+                "Switch the working copy to {}/{name}? {along}",
+                self.branch_tab.folder()
+            ),
+            action: Pending::Switch { url },
+        });
     }
 
     /// Shows the other tab of the Branches panel.
@@ -1485,6 +1519,7 @@ impl App {
     fn run_pending(&mut self, action: Pending) {
         let result = match &action {
             Pending::UpdateTo { revision, path } => self.svn.update_to(*revision, path),
+            Pending::Switch { url } => self.svn.switch(url),
             Pending::Undo {
                 revision,
                 source,
@@ -1673,6 +1708,7 @@ impl App {
             KeyCode::Char('u') if control(key) => self.move_by(self.half_list(), false),
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
+            KeyCode::Char(' ') if self.focus == Panel::Branches => self.ask_switch_branch(),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
             KeyCode::Char('A') => self.toggle_all_files(),
@@ -1944,7 +1980,9 @@ impl App {
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  Tab/1-5: panel  r: reload  @: command log"
             }
-            Panel::Branches => "[/]: branches/tags  j/k: select  Enter: log  Tab: panels  q: quit",
+            Panel::Branches => {
+                "[/]: branches/tags  j/k: select  Enter: log  Space: switch  q: quit"
+            }
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
@@ -3311,6 +3349,33 @@ pub(crate) mod tests {
         );
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.log_target, None);
+    }
+
+    #[test]
+    fn space_asks_before_switching_and_counts_the_local_changes() {
+        let mut app = with_branches();
+        app.files = vec![
+            FileStatus {
+                path: "a".into(),
+                item: Item::Modified,
+            },
+            FileStatus {
+                path: "b".into(),
+                item: Item::Unversioned,
+            },
+        ];
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Confirm {
+                question: "Switch the working copy to branches/fix? 1 local change goes along."
+                    .into(),
+                action: Pending::Switch {
+                    url: "file:///nonexistent/branches/fix".into()
+                }
+            })
+        );
+        assert!(app.marks.is_empty());
     }
 
     #[test]

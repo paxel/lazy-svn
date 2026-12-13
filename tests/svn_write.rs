@@ -345,3 +345,55 @@ fn w_changes_a_log_message_only_where_the_server_allows_it() {
         .unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains("Typo"));
 }
+
+/// A fixture with `branches` and `tags` beside `trunk`, and a branch `fix` of trunk.
+fn with_branch(f: &Fixture) -> String {
+    let root = f.url.trim_end_matches("/trunk").to_string();
+    for folder in ["branches", "tags"] {
+        f.svn(&["mkdir", "-q", "-m", folder, &format!("{root}/{folder}")]);
+    }
+    f.svn(&[
+        "copy",
+        "-q",
+        "-m",
+        "Branch fix",
+        &f.url,
+        &format!("{root}/branches/fix"),
+    ]);
+    root
+}
+
+fn read_branches(app: &mut App) {
+    while app.branches_loading() {
+        app.tick();
+    }
+}
+
+#[test]
+fn space_switches_to_a_branch_and_takes_the_local_changes_along() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let root = with_branch(&f);
+    f.write("a.txt", "local\n");
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    read_branches(&mut app);
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(
+        app.info.as_ref().unwrap().url,
+        format!("{root}/branches/fix")
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "local\n"
+    );
+}
