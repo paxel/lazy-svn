@@ -1578,7 +1578,10 @@ impl App {
         match files {
             Ok(mut files) => {
                 // svn keeps a file that needs a lock read-only until it is locked.
-                for file in files.iter_mut().filter(|f| f.lock.is_none()) {
+                for file in files
+                    .iter_mut()
+                    .filter(|f| f.lock.is_none() && f.item != Item::Unversioned)
+                {
                     file.needs_lock = std::fs::metadata(self.svn.dir().join(&file.path))
                         .is_ok_and(|m| m.is_file() && m.permissions().readonly());
                 }

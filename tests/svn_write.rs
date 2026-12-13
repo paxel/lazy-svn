@@ -1206,3 +1206,48 @@ fn a_moved_file_is_not_stashed() {
     assert!(app.stashes.is_empty());
     assert!(f.wc.join("b.txt").exists());
 }
+
+#[test]
+fn a_lock_held_by_someone_else_shows_its_owner_and_cannot_be_taken() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["propset", "-q", "svn:needs-lock", "*", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.svn(&["update", "-q"]);
+    let other = f.wc.parent().unwrap().join("bob-wc");
+    common::run(
+        f.wc.parent().unwrap(),
+        "svn",
+        &["checkout", "-q", &f.url, other.to_str().unwrap()],
+    );
+    common::run(
+        &other,
+        "svn",
+        &[
+            "lock",
+            "-q",
+            "--username",
+            "bob",
+            "-m",
+            "bob has it",
+            "a.txt",
+        ],
+    );
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "a.txt");
+    app.show_selected();
+    assert_eq!(app.main[0], "Locked by bob: bob has it");
+    press(&mut app, KeyCode::Char('K'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.message.is_some());
+    select(&mut app, "a.txt");
+    assert_eq!(app.selected_file().unwrap().lock, None);
+}
