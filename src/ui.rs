@@ -707,7 +707,7 @@ pub(crate) mod tests {
         assert!(screen.contains("[3] Log r7"));
         assert!(screen.contains("A /trunk/new.txt"));
         assert!(screen.contains("D /trunk/old.txt"));
-        assert!(screen.contains("Esc: back to the revisions"));
+        assert!(screen.contains("t: undo  Esc: back"));
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         assert_eq!(terminal.backend().buffer()[(36, 1)].fg, Color::Green);
