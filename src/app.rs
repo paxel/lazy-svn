@@ -3719,7 +3719,7 @@ pub(crate) mod tests {
         assert_eq!(
             app.log_target,
             Some(LogTarget {
-                merge_source: None,
+                merge_source: Some("file:///nonexistent/tags/1.0".into()),
                 arg: "file:///nonexistent/tags/1.0".into(),
                 wc_path: None,
                 label: "tags/1.0".into()
