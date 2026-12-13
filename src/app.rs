@@ -94,11 +94,20 @@ impl Panel {
     }
 }
 
+/// A change that waits for a confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    /// `svn update -r revision path`.
+    UpdateTo { revision: u64, path: String },
+}
+
 /// A window over the panels that takes the keys while it is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
     /// The commit message being typed.
     Commit { message: String },
+    /// Asks before a change: `y` runs it, any other key cancels.
+    Confirm { question: String, action: Pending },
     /// Asks before `svn revert` throws local changes away.
     ConfirmRevert { paths: Vec<String> },
     /// How to resolve the conflict of one file.
@@ -1121,6 +1130,11 @@ impl App {
                 }
                 Typed::Edited => self.popup = Some(Popup::Rename { from, to }),
             },
+            Popup::Confirm { action, .. } => {
+                if key.code == KeyCode::Char('y') {
+                    self.run_pending(action);
+                }
+            }
             Popup::ConfirmRevert { paths } => {
                 if key.code == KeyCode::Char('y') {
                     let result = self.svn.revert(&paths);
@@ -1286,6 +1300,50 @@ impl App {
         self.show_selected();
     }
 
+    fn run_pending(&mut self, action: Pending) {
+        let result = match &action {
+            Pending::UpdateTo { revision, path } => self.svn.update_to(*revision, path),
+        };
+        self.after_change(result);
+    }
+
+    /// The working-copy path the Log is about: `.`, or the open file when the working
+    /// copy holds it.
+    fn log_wc_path(&mut self) -> Option<String> {
+        match &self.log_target {
+            None => Some(".".to_string()),
+            Some(target) => match &target.wc_path {
+                Some(path) => Some(path.clone()),
+                None => {
+                    self.message = Some(format!("{} is not in this working copy.", target.label));
+                    None
+                }
+            },
+        }
+    }
+
+    /// Asks before bringing what the Log shows to the selected revision.
+    fn ask_update_to(&mut self) {
+        if self.focus != Panel::Log || self.log_paths.is_some() {
+            return;
+        }
+        let Some(revision) = self.selected_log_entry().map(|e| e.revision) else {
+            return;
+        };
+        let Some(path) = self.log_wc_path() else {
+            return;
+        };
+        let what = if path == "." {
+            "the working copy".to_string()
+        } else {
+            path.clone()
+        };
+        self.popup = Some(Popup::Confirm {
+            question: format!("Update {what} to r{revision}?"),
+            action: Pending::UpdateTo { revision, path },
+        });
+    }
+
     fn cleanup(&mut self) {
         let result = self.svn.cleanup();
         self.after_change(result);
@@ -1332,6 +1390,7 @@ impl App {
             KeyCode::Char('L') => self.open_history(),
             KeyCode::Char('b') => self.blame(),
             KeyCode::Char('W') => self.mark_base(),
+            KeyCode::Char('U') => self.ask_update_to(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
@@ -1554,6 +1613,7 @@ impl App {
                 return "Enter: commit  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
+            Some(Popup::Confirm { .. }) => return "y: yes  any other key: cancel",
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
             Some(Popup::Switch { .. }) => {
@@ -1581,7 +1641,7 @@ impl App {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  Esc: back to the revisions"
             }
             Panel::Log => {
-                "j/k: select  Enter: changed files  l: details  /: filter  W: compare  R: read again  u: update"
+                "j/k: select  Enter: changed files  l: details  /: filter  W: compare  U: update to  R: read again"
             }
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
@@ -2806,6 +2866,39 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('W')));
         app.handle_key(key(KeyCode::Char('W')));
         assert_eq!(app.diff_base, None);
+    }
+
+    #[test]
+    fn shift_u_asks_before_updating_what_the_log_shows() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(5), entry(4)]));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('U')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Confirm {
+                question: "Update the working copy to r4?".into(),
+                action: Pending::UpdateTo {
+                    revision: 4,
+                    path: ".".into()
+                }
+            })
+        );
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(app.popup, None);
+        app.log_target = Some(LogTarget {
+            arg: "file:///nonexistent/branches/b/x.txt@4".into(),
+            wc_path: None,
+            label: "/branches/b/x.txt".into(),
+        });
+        app.handle_key(key(KeyCode::Char('U')));
+        assert_eq!(app.popup, None);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("/branches/b/x.txt is not in this working copy.")
+        );
     }
 
     #[test]

@@ -155,6 +155,17 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Confirm { question, .. } => {
+            let lines = vec![
+                Line::from(question.clone()),
+                Line::raw(""),
+                Line::from("y: yes   any other key: cancel"),
+            ];
+            let block = Block::bordered()
+                .title(" Confirm ")
+                .border_style(Style::new().fg(Color::Yellow));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::ConfirmRevert { paths } => {
             let mut lines = vec![
                 Line::from("Throw away the local changes of:"),
@@ -689,6 +700,21 @@ pub(crate) mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         terminal.draw(|frame| draw(frame, &app)).unwrap();
         assert_eq!(terminal.backend().buffer()[(36, 1)].fg, Color::Green);
+    }
+
+    #[test]
+    fn a_confirmation_shows_its_question() {
+        let mut app = app();
+        app.popup = Some(Popup::Confirm {
+            question: "Update a.txt to r3?".into(),
+            action: crate::app::Pending::UpdateTo {
+                revision: 3,
+                path: "a.txt".into(),
+            },
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Update a.txt to r3?"));
+        assert!(screen.contains("y: yes"));
     }
 
     #[test]

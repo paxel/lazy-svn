@@ -298,6 +298,12 @@ impl Svn {
         self.run(&with_paths(&["revert", "--depth", "infinity", "--"], paths))
     }
 
+    /// Brings `path` of the working copy to `revision`, newer or older.
+    pub fn update_to(&self, revision: u64, path: &str) -> Result<String> {
+        let revision = revision.to_string();
+        self.run(&["update", "-r", &revision, "--", path])
+    }
+
     /// Removes stale working-copy locks and finishes interrupted operations.
     pub fn cleanup(&self) -> Result<String> {
         self.run(&["cleanup"])
