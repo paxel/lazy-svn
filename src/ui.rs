@@ -199,7 +199,8 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             if props.is_empty() {
                 lines.push(Line::styled("No properties.", Style::new().fg(Color::Gray)));
             }
-            let rows = inner_rows(area).saturating_sub(2);
+            // A few rows of names; the rest of the popup shows the selected value in full.
+            let rows = inner_rows(area).saturating_sub(2).min(4);
             lines.extend(
                 props
                     .iter()
@@ -221,6 +222,13 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             if let Some(name) = new_name {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(format!("New property: {name}▏")));
+            } else if let Some(property) = props.get(*selected) {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    format!("{}:", property.name),
+                    Style::new().fg(Color::Gray),
+                ));
+                lines.extend(property.value.lines().map(|l| Line::raw(l.to_string())));
             }
             let title = if *local {
                 format!(" Properties of {target} ")
@@ -1040,6 +1048,34 @@ pub(crate) mod tests {
         assert!(screen.contains("fix-login"));
         app.branch_tab = BranchTab::Tags;
         assert!(render(&app).contains("E170000"));
+    }
+
+    #[test]
+    fn the_properties_popup_shows_the_selected_value_in_full() {
+        let mut app = app();
+        let property = |name: &str, value: &str| crate::svn::Property {
+            name: name.into(),
+            value: value.into(),
+        };
+        app.popup = Some(Popup::Properties {
+            target: "file:///r/trunk@3".into(),
+            local: false,
+            props: vec![
+                property("svn:externals", "^/lib ext\n^/tools tools\n"),
+                property("owner", "me"),
+            ],
+            selected: 0,
+            new_name: None,
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Properties of file:///r/trunk@3, read-only"));
+        assert!(screen.contains("svn:externals = ^/lib ext …"));
+        assert!(screen.contains("owner = me"));
+        assert!(screen.contains("^/tools tools"));
+        if let Some(Popup::Properties { new_name, .. }) = &mut app.popup {
+            *new_name = Some("svn:eol".into());
+        }
+        assert!(render(&app).contains("New property: svn:eol"));
     }
 
     #[test]
