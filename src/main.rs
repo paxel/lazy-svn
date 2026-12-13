@@ -11,7 +11,7 @@ use lazy_svn::cache::cache_dir;
 use lazy_svn::config::config_dir;
 use lazy_svn::external;
 use lazy_svn::recent::state_dir;
-use lazy_svn::svn::Svn;
+use lazy_svn::svn::{Svn, SvnError};
 use lazy_svn::ui;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
@@ -71,10 +71,16 @@ fn main() -> ExitCode {
             // After the first reload, so the startup lines are the newest in the command log.
             app.welcome();
         }
-        // Outside a working copy: start with the switch popup to pick or check one out.
-        Err(e) => {
+        // svn ran and refused: outside a working copy, start with the switch popup to
+        // pick or check one out.
+        Err(e @ SvnError::Failed { .. }) => {
             app.welcome();
             app.start_outside(&e.to_string());
+        }
+        // svn did not run at all, or the folder is missing.
+        Err(e) => {
+            eprintln!("lazysvn: {e}");
+            return ExitCode::FAILURE;
         }
     }
 
