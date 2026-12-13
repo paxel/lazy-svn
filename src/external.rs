@@ -21,7 +21,7 @@ pub fn run(
             Ok(())
         }
         External::Interactive { args } => {
-            println!("svn needs a login: running `{}`", svn.command_line(args));
+            println!("lazysvn steps aside: running `{}`", svn.command_line(args));
             let status = svn.interactive(args).status()?;
             print!("\nsvn finished ({status}). Press Enter to return to lazysvn.");
             io::stdout().flush()?;

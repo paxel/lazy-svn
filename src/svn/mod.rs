@@ -209,6 +209,47 @@ impl Svn {
         self.run(&["switch", "--", url, "."])
     }
 
+    /// What `svn info` says about a tree conflict of `path`: its description and the two
+    /// sides, or all of `svn info` when it names none.
+    pub fn tree_conflict(&self, path: &str) -> Result<String> {
+        let text = self.run(&["info", "--", path])?;
+        Ok(match text.find("Tree conflict:") {
+            Some(at) => text.get(at..).unwrap_or_default().to_string(),
+            None => text,
+        })
+    }
+
+    /// The revisions of the working copy's items; more than one is a mixed-revision
+    /// working copy.
+    pub fn revisions(&self) -> Result<Vec<u64>> {
+        let text = self.run(&["info", "-R", "--show-item", "revision"])?;
+        Ok(text
+            .lines()
+            .filter_map(|l| l.split_whitespace().next()?.parse().ok())
+            .collect())
+    }
+
+    /// The revisions of `source` not merged into the working copy yet.
+    pub fn eligible(&self, source: &str) -> Result<Vec<u64>> {
+        let text = self.run(&["mergeinfo", "--show-revs", "eligible", "--", source, "."])?;
+        Ok(text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix('r')?.parse().ok())
+            .collect())
+    }
+
+    /// Merges every change of `source` not merged yet: svn's automatic merge.
+    pub fn merge(&self, source: &str) -> Result<String> {
+        self.run(&["merge", "--", source, "."])
+    }
+
+    /// Merges the changes of `revisions` of `source` into the working copy.
+    pub fn merge_revisions(&self, source: &str, revisions: &[u64]) -> Result<String> {
+        let list: Vec<String> = revisions.iter().map(u64::to_string).collect();
+        let list = list.join(",");
+        self.run(&["merge", "-c", &list, "--", source, "."])
+    }
+
     /// Copies `from`, at HEAD or at `revision`, to `to` in the repository, as one commit
     /// with `message`: a new branch or tag. The revision follows `from`'s history back, so
     /// a branch can be copied as it was before it existed.

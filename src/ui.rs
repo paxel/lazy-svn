@@ -95,6 +95,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 Line::from("t  take theirs (theirs-full)"),
                 Line::from("r  mark as resolved, as edited (working)"),
                 Line::from("e  edit the file"),
+                Line::from("l  svn's resolver: l starts the merge tool, then r"),
                 Line::raw(""),
                 Line::from("Esc  cancel"),
             ];
@@ -369,7 +370,11 @@ fn item_color(item: &Item) -> Color {
     match item {
         Item::Modified | Item::Replaced => Color::Yellow,
         Item::Added => Color::Green,
-        Item::Deleted | Item::Missing | Item::Conflicted | Item::Obstructed => Color::Red,
+        Item::Deleted
+        | Item::Missing
+        | Item::Conflicted
+        | Item::TreeConflict
+        | Item::Obstructed => Color::Red,
         Item::Unversioned | Item::Other(_) => Color::Gray,
         Item::Normal => Color::Reset,
     }
@@ -486,13 +491,29 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
         return draw_paths(frame, app, area, open);
     }
     let visible = app.visible_log();
+    // A branch's log marks what can still be merged, and what is marked to merge.
+    let merging = app
+        .log_target
+        .as_ref()
+        .is_some_and(|t| t.merge_source.is_some());
     let mut items: Vec<ListItem> = visible
         .iter()
         .filter_map(|&i| app.log.get(i))
         .map(|entry| {
             let date = entry.date.get(..10).unwrap_or(&entry.date);
             let subject = entry.message.lines().next().unwrap_or_default();
+            let mark = match (merging, entry.revision) {
+                (false, _) => Span::raw(""),
+                (true, r) if app.log_marks.contains(&r) => {
+                    Span::styled("● ", Style::new().fg(Color::Green))
+                }
+                (true, r) if app.eligible.contains(&r) => {
+                    Span::styled("+ ", Style::new().fg(Color::Cyan))
+                }
+                (true, _) => Span::raw("  "),
+            };
             ListItem::new(Line::from(vec![
+                mark,
                 Span::styled(
                     format!("r{} ", entry.revision),
                     Style::new().fg(Color::Yellow),
@@ -877,6 +898,33 @@ pub(crate) mod tests {
         assert!(screen.contains("fix-login"));
         app.branch_tab = BranchTab::Tags;
         assert!(render(&app).contains("E170000"));
+    }
+
+    #[test]
+    fn a_branch_log_marks_what_can_be_merged_and_what_is_marked() {
+        let mut app = app();
+        app.log_target = Some(crate::app::LogTarget {
+            arg: "file:///r/branches/fix".into(),
+            wc_path: None,
+            label: "branches/fix".into(),
+            merge_source: Some("file:///r/branches/fix".into()),
+        });
+        app.log = [7, 6, 5]
+            .into_iter()
+            .map(|revision| crate::svn::LogEntry {
+                revision,
+                author: "bob".into(),
+                date: "2026-12-13".into(),
+                message: format!("Fix {revision}"),
+                paths: Vec::new(),
+            })
+            .collect();
+        app.eligible = [7, 6].into();
+        app.log_marks = [6].into();
+        let screen = render(&app);
+        assert!(screen.contains("+ r7 bob"));
+        assert!(screen.contains("● r6 bob"));
+        assert!(screen.contains("  r5 bob"));
     }
 
     #[test]

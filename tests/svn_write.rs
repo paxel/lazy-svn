@@ -576,3 +576,163 @@ fn a_checkout_below_trunk_branches_and_switches_the_whole_line() {
         format!("{root}/branches/fix/src")
     );
 }
+
+/// Commits `content` to `name` on the branch `fix` from a checkout of its own.
+fn commit_on_fix(f: &Fixture, root: &str, name: &str, content: &str, message: &str) {
+    let fix = f.wc.parent().unwrap().join("fix-wc");
+    if !fix.exists() {
+        common::run(
+            f.wc.parent().unwrap(),
+            "svn",
+            &[
+                "checkout",
+                "-q",
+                &format!("{root}/branches/fix"),
+                fix.to_str().unwrap(),
+            ],
+        );
+    }
+    let new = !fix.join(name).exists();
+    std::fs::write(fix.join(name), content).unwrap();
+    if new {
+        common::run(&fix, "svn", &["add", "-q", name]);
+    }
+    common::run(&fix, "svn", &["commit", "-q", "-m", message]);
+}
+
+#[test]
+fn shift_m_merges_the_chosen_revisions_of_a_branch() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let root = with_branch(&f);
+    commit_on_fix(&f, &root, "one.txt", "1\n", "One");
+    commit_on_fix(&f, &root, "two.txt", "2\n", "Two");
+    f.svn(&["update", "-q"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    read_branches(&mut app);
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Enter);
+    while app.log_is_loading() {
+        app.tick();
+    }
+    assert_eq!(app.message, None);
+    assert_eq!(app.eligible.len(), 2);
+    let two = app.log.iter().position(|e| e.message == "Two").unwrap();
+    app.log_selected = two;
+    press(&mut app, KeyCode::Char('M'));
+    assert_eq!(app.message, None);
+    assert!(f.wc.join("two.txt").exists());
+    assert!(!f.wc.join("one.txt").exists());
+}
+
+#[test]
+fn a_merge_into_mixed_revisions_offers_an_update_first() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let root = with_branch(&f);
+    commit_on_fix(&f, &root, "one.txt", "1\n", "One");
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Mixed now"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    read_branches(&mut app);
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Enter);
+    while app.log_is_loading() {
+        app.tick();
+    }
+    press(&mut app, KeyCode::Char('M'));
+    assert!(matches!(
+        app.popup,
+        Some(lazy_svn::app::Popup::Confirm { .. })
+    ));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    let revisions: std::collections::BTreeSet<u64> =
+        app.svn.revisions().unwrap().into_iter().collect();
+    assert_eq!(revisions.len(), 1);
+}
+
+#[test]
+fn shift_m_on_a_branch_merges_all_of_it_after_naming_the_count() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let root = with_branch(&f);
+    commit_on_fix(&f, &root, "one.txt", "1\n", "One");
+    commit_on_fix(&f, &root, "two.txt", "2\n", "Two");
+    f.svn(&["update", "-q"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    read_branches(&mut app);
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('M'));
+    let Some(lazy_svn::app::Popup::Confirm { question, .. }) = &app.popup else {
+        panic!("no confirmation: {:?}", app.message);
+    };
+    assert_eq!(
+        question,
+        "Merge branches/fix into the working copy? 2 revisions come in."
+    );
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert!(f.wc.join("one.txt").exists() && f.wc.join("two.txt").exists());
+}
+
+#[test]
+fn a_tree_conflict_shows_its_description() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let root = with_branch(&f);
+    commit_on_fix(&f, &root, "a.txt", "edited on fix\n", "Edit a");
+    f.svn(&["delete", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Delete a"]);
+    f.svn(&["update", "-q"]);
+    let _ = std::process::Command::new("svn")
+        .args([
+            "merge",
+            "--non-interactive",
+            "--",
+            &format!("{root}/branches/fix"),
+            ".",
+        ])
+        .current_dir(&f.wc)
+        .output()
+        .unwrap();
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    select(&mut app, "a.txt");
+    assert_eq!(
+        app.files[app.file_selected].item,
+        lazy_svn::svn::Item::TreeConflict
+    );
+    app.show_selected();
+    assert!(
+        app.main
+            .first()
+            .is_some_and(|l| l.starts_with("Tree conflict:")),
+        "{:?}",
+        app.main
+    );
+    press(&mut app, KeyCode::Char('R'));
+    assert!(matches!(
+        app.external,
+        Some(lazy_svn::app::External::Interactive { .. })
+    ));
+}

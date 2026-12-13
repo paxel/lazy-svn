@@ -14,6 +14,9 @@ pub enum Item {
     Unversioned,
     Missing,
     Conflicted,
+    /// A tree conflict: the path was changed in one place and moved, deleted or added in
+    /// the other.
+    TreeConflict,
     Obstructed,
     /// Unchanged; only listed when every file is asked for.
     Normal,
@@ -30,7 +33,7 @@ impl Item {
             Item::Replaced => 'R',
             Item::Unversioned => '?',
             Item::Missing => '!',
-            Item::Conflicted => 'C',
+            Item::Conflicted | Item::TreeConflict => 'C',
             Item::Obstructed => '~',
             Item::Normal | Item::Other(_) => ' ',
         }
@@ -113,7 +116,7 @@ fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
         };
         let props_modified = matches!(status.attribute("props"), Some("modified" | "conflicted"));
         let item = match status.attribute("item").unwrap_or_default() {
-            _ if status.attribute("tree-conflicted") == Some("true") => Item::Conflicted,
+            _ if status.attribute("tree-conflicted") == Some("true") => Item::TreeConflict,
             "modified" => Item::Modified,
             "added" => Item::Added,
             "deleted" => Item::Deleted,
@@ -206,6 +209,16 @@ mod tests {
                 ("untracked.txt", Item::Unversioned),
             ]
         );
+    }
+
+    #[test]
+    fn status_tells_tree_conflicts_apart() {
+        let text = r#"<?xml version="1.0"?><status><target path=".">
+            <entry path="a.txt"><wc-status item="missing" tree-conflicted="true" props="none"/></entry>
+            </target></status>"#;
+        let files = parse_status(text).unwrap();
+        assert_eq!(files[0].item, Item::TreeConflict);
+        assert_eq!(files[0].item.letter(), 'C');
     }
 
     #[test]
