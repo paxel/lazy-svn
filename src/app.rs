@@ -114,6 +114,8 @@ pub enum Pending {
     Update,
     /// `svn switch url`: the working copy moves to another branch or tag.
     Switch { url: String },
+    /// `svn patch file`: applies a patch file to the working copy.
+    Patch { file: String },
     /// `svn merge -c -revision source target`: takes a revision's changes back.
     Undo {
         revision: u64,
@@ -203,6 +205,12 @@ pub enum Popup {
         selected: usize,
         /// The name of a new property being typed.
         new_name: Option<String>,
+    },
+    /// The patch file to write the local changes to, or to apply.
+    Patch {
+        /// Write the marked files' changes, or all of them; otherwise apply the file.
+        write: bool,
+        path: String,
     },
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
@@ -2212,6 +2220,16 @@ impl App {
                 }
                 Typed::Edited => self.popup = Some(Popup::Ignore { folder, pattern }),
             },
+            Popup::Patch { write, mut path } => match type_into(&mut path, key) {
+                Typed::Esc => {}
+                Typed::Enter if path.trim().is_empty() => {
+                    self.message = Some("Type the patch file's path first.".into());
+                    self.popup = Some(Popup::Patch { write, path });
+                }
+                Typed::Enter if write => self.write_patch(path.trim()),
+                Typed::Enter => self.preview_patch(path.trim()),
+                Typed::Edited => self.popup = Some(Popup::Patch { write, path }),
+            },
             Popup::Rename { from, mut to } => match type_into(&mut to, key) {
                 Typed::Esc => {}
                 Typed::Enter if to.trim().is_empty() || to.trim() == from => {
@@ -2400,6 +2418,72 @@ impl App {
         self.after_change(result);
     }
 
+    /// Opens the popup for a patch file to write or to apply, filled in with a file
+    /// named like the working copy next to it.
+    fn ask_patch(&mut self, write: bool) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let dir = self.svn.dir();
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "changes".to_string());
+        let path = self.checkout_base().join(format!("{name}.patch"));
+        self.popup = Some(Popup::Patch {
+            write,
+            path: path.display().to_string(),
+        });
+    }
+
+    /// A typed path, relative to the working copy unless it is absolute.
+    fn wc_relative(&self, path: &str) -> std::path::PathBuf {
+        self.svn.dir().join(path)
+    }
+
+    /// Writes the changes of the marked files, or all local changes, to `path` as a patch.
+    fn write_patch(&mut self, path: &str) {
+        let paths: Vec<String> = self.marks.iter().cloned().collect();
+        let diff = match self.svn.diff_git(&paths) {
+            Ok(diff) => diff,
+            Err(e) => {
+                self.message = Some(e.to_string());
+                return;
+            }
+        };
+        if diff.trim().is_empty() {
+            self.message = Some("No local changes to write.".to_string());
+            return;
+        }
+        let file = self.wc_relative(path);
+        self.message = Some(match std::fs::write(&file, diff) {
+            Ok(()) => format!("Patch written to {}.", file.display()),
+            Err(e) => format!("Cannot write {}: {e}", file.display()),
+        });
+    }
+
+    /// Shows what the patch `path` would change in the main pane, and asks before
+    /// applying it.
+    fn preview_patch(&mut self, path: &str) {
+        let file = self.wc_relative(path).display().to_string();
+        match self.svn.patch(&file, true) {
+            Ok(output) => {
+                self.main = if output.trim().is_empty() {
+                    vec!["The patch changes nothing here.".to_string()]
+                } else {
+                    output.lines().map(str::to_string).collect()
+                };
+                self.main_scroll = 0;
+                self.popup = Some(Popup::Confirm {
+                    question: format!("Apply {file}? The main pane shows what it changes."),
+                    action: Pending::Patch { file },
+                });
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
     fn ask_revert(&mut self) {
         let paths = self.targets();
         if self.focus == Panel::Files && !paths.is_empty() {
@@ -2505,6 +2589,7 @@ impl App {
             Pending::Switch { url } => self.svn.switch(url),
             Pending::Update => self.svn.update(),
             Pending::MergeBranch { source } => self.svn.merge(source),
+            Pending::Patch { file } => self.svn.patch(file, false),
             Pending::Undo {
                 revision,
                 source,
@@ -2713,6 +2798,8 @@ impl App {
             KeyCode::Char('m') => self.ask_rename(),
             KeyCode::Char('i') => self.ask_ignore(),
             KeyCode::Char('p') => self.ask_properties(),
+            KeyCode::Char('P') => self.ask_patch(true),
+            KeyCode::Char('F') => self.ask_patch(false),
             KeyCode::Char('L') => self.open_history(),
             KeyCode::Char('b') => self.blame(),
             KeyCode::Char('W') => self.mark_base(),
@@ -2952,6 +3039,8 @@ impl App {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::Patch { write: true, .. }) => return "Enter: write the patch  Esc: cancel",
+            Some(Popup::Patch { .. }) => return "Enter: show what it changes  Esc: cancel",
             Some(Popup::DeleteBranch { .. }) => return "Enter: delete the branch  Esc: cancel",
             Some(Popup::Relocate { .. }) => return "Enter: relocate  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
@@ -2989,7 +3078,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
@@ -4134,6 +4223,25 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Char('e')));
         assert_eq!(app.external, None);
+    }
+
+    #[test]
+    fn shift_p_and_shift_f_open_the_patch_popups_only_in_the_files() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('P')));
+        assert!(
+            matches!(&app.popup, Some(Popup::Patch { write: true, path }) if path.ends_with("nonexistent.patch"))
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('F')));
+        assert!(matches!(
+            &app.popup,
+            Some(Popup::Patch { write: false, .. })
+        ));
+        app.handle_key(key(KeyCode::Esc));
+        app.focus = Panel::Log;
+        app.handle_key(key(KeyCode::Char('P')));
+        assert_eq!(app.popup, None);
     }
 
     #[test]

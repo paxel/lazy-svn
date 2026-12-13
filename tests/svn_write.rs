@@ -996,3 +996,55 @@ fn a_checkout_finished_after_a_login_is_switched_to() {
     assert_eq!(app.svn.dir(), target.as_path());
     assert_eq!(app.checkout_target, None);
 }
+
+#[test]
+fn shift_p_writes_a_patch_and_shift_f_applies_it_after_a_dry_run() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.write("b.txt", "b\n");
+    f.svn(&["add", "-q", "a.txt", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a and b"]);
+    f.write("a.txt", "a2\n");
+    f.write("b.txt", "b2\n");
+    let patch = f.wc.parent().unwrap().join("a.patch");
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    select(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('P'));
+    let Some(lazy_svn::app::Popup::Patch { path, .. }) = &mut app.popup else {
+        panic!("no patch popup");
+    };
+    *path = patch.display().to_string();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.message,
+        Some(format!("Patch written to {}.", patch.display()))
+    );
+    let written = std::fs::read_to_string(&patch).unwrap();
+    assert!(written.contains("+a2"));
+    assert!(!written.contains("b2"));
+
+    f.svn(&["revert", "-q", "a.txt"]);
+    app.reload();
+    press(&mut app, KeyCode::Char('F'));
+    let Some(lazy_svn::app::Popup::Patch { path, .. }) = &mut app.popup else {
+        panic!("no patch popup");
+    };
+    *path = patch.display().to_string();
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        app.main.iter().any(|l| l.contains("a.txt")),
+        "{:?}",
+        app.main
+    );
+    assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a\n");
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a2\n");
+}

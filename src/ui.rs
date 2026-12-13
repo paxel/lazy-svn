@@ -251,6 +251,25 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Patch { write, path } => {
+            let (title, what) = if *write {
+                (
+                    " Write a patch ",
+                    "The marked files' changes, or all local changes, go to:",
+                )
+            } else {
+                (" Apply a patch ", "The patch file to apply:")
+            };
+            let lines = vec![
+                Line::from(what),
+                Line::raw(""),
+                Line::from(format!("{path}▏")),
+            ];
+            let block = Block::bordered()
+                .title(title)
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Rename { from, to } => {
             let lines = vec![
                 Line::from(format!("From: {from}")),
@@ -948,6 +967,25 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("No recent working copies."));
         assert!(screen.contains("Path: /x▏"));
+    }
+
+    #[test]
+    fn the_patch_popups_say_whether_they_write_or_apply() {
+        let mut app = app();
+        app.popup = Some(Popup::Patch {
+            write: true,
+            path: "/tmp/wc.patch".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Write a patch"));
+        assert!(screen.contains("/tmp/wc.patch▏"));
+        app.popup = Some(Popup::Patch {
+            write: false,
+            path: "fix.patch".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Apply a patch"));
+        assert!(screen.contains("fix.patch▏"));
     }
 
     #[test]

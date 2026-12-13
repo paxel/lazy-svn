@@ -501,6 +501,25 @@ impl Svn {
         self.run(&["diff", "-c", &change, "--", target])
     }
 
+    /// The local changes of `paths`, or of the whole working copy when it is empty, as a
+    /// patch in git's format, which keeps added, deleted and binary files.
+    pub fn diff_git(&self, paths: &[String]) -> Result<String> {
+        if paths.is_empty() {
+            return self.run(&["diff", "--git", "--", "."]);
+        }
+        self.run(&with_paths(&["diff", "--git", "--"], paths))
+    }
+
+    /// Applies the patch `file` to the working copy; with `dry_run` only says what it
+    /// would change.
+    pub fn patch(&self, file: &str, dry_run: bool) -> Result<String> {
+        if dry_run {
+            self.run(&["patch", "--dry-run", "--", file, "."])
+        } else {
+            self.run(&["patch", "--", file, "."])
+        }
+    }
+
     /// The plain-text diff of one path against its base revision.
     pub fn diff(&self, path: &str) -> Result<String> {
         self.run(&["diff", "--", path])
