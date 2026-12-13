@@ -95,6 +95,7 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 Line::from("t  take theirs (theirs-full)"),
                 Line::from("r  mark as resolved, as edited (working)"),
                 Line::from("e  edit the file"),
+                Line::from("l  open svn's merge tool (launch)"),
                 Line::raw(""),
                 Line::from("Esc  cancel"),
             ];

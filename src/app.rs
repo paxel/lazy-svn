@@ -1535,6 +1535,18 @@ impl App {
                         });
                         return;
                     }
+                    KeyCode::Char('l') => {
+                        if crate::merge_tool::is_set_up() {
+                            self.external = Some(External::Interactive {
+                                args: ["resolve", "--accept", "launch", "--", &path]
+                                    .map(str::to_string)
+                                    .to_vec(),
+                            });
+                        } else {
+                            self.message = Some(crate::merge_tool::HOW_TO_SET_UP.to_string());
+                        }
+                        return;
+                    }
                     KeyCode::Esc => return,
                     _ => {
                         self.popup = Some(Popup::Resolve { path });
@@ -2302,7 +2314,7 @@ impl App {
                 return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
             }
             Some(Popup::Resolve { .. }) => {
-                return "m: keep mine  t: take theirs  r: mark resolved  e: edit  Esc: cancel";
+                return "m: mine  t: theirs  r: resolved  e: edit  l: merge tool  Esc: cancel";
             }
             None => {}
         }
@@ -3878,6 +3890,30 @@ pub(crate) mod tests {
             Some("Commit or revert the local changes before merging.")
         );
         assert!(!app.command_lines().iter().any(|l| l.contains("mergeinfo")));
+    }
+
+    #[test]
+    fn l_in_the_resolve_popup_launches_the_merge_tool_or_says_how_to_set_one_up() {
+        let mut app = app();
+        app.popup = Some(Popup::Resolve {
+            path: "a.txt".into(),
+        });
+        app.handle_key(key(KeyCode::Char('l')));
+        assert_eq!(app.popup, None);
+        let launched = External::Interactive {
+            args: ["resolve", "--accept", "launch", "--", "a.txt"]
+                .map(str::to_string)
+                .to_vec(),
+        };
+        if crate::merge_tool::is_set_up() {
+            assert_eq!(app.external, Some(launched));
+        } else {
+            assert_eq!(app.external, None);
+            assert_eq!(
+                app.message.as_deref(),
+                Some(crate::merge_tool::HOW_TO_SET_UP)
+            );
+        }
     }
 
     #[test]
