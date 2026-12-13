@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{
-    App, CheckoutField, CopyField, Panel, Popup, RevisionPaths, inner_rows, list_offset,
+    App, CheckoutField, CopyField, FileRow, Panel, Popup, RevisionPaths, inner_rows, list_offset,
 };
 use crate::branches::BranchTab;
 use crate::svn::Item;
@@ -397,8 +397,50 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Red));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
-        Popup::Commit { message } => {
-            let scope = if app.marks.is_empty() {
+        Popup::Changelist {
+            names,
+            selected,
+            name,
+        } => {
+            let typing = !name.is_empty();
+            let mut lines = vec![
+                Line::from(format!("New changelist: {name}▏")),
+                Line::raw(""),
+            ];
+            let rows = inner_rows(area).saturating_sub(2);
+            if names.is_empty() {
+                lines.push(Line::styled(
+                    "No changelists yet: type a name.",
+                    Style::new().fg(Color::Gray),
+                ));
+            }
+            lines.extend(
+                names
+                    .iter()
+                    .enumerate()
+                    .skip(list_offset(*selected, rows))
+                    .take(usize::from(rows))
+                    .map(|(i, n)| {
+                        let text = format!("  {n}");
+                        if i == *selected && !typing {
+                            Line::styled(text, selection_style())
+                        } else {
+                            Line::raw(text)
+                        }
+                    }),
+            );
+            let block = Block::bordered()
+                .title(" Changelist ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Commit {
+            message,
+            changelist,
+        } => {
+            let scope = if let Some(name) = changelist {
+                format!(" Commit changelist {name} ")
+            } else if app.marks.is_empty() {
                 " Commit all changes ".to_string()
             } else {
                 format!(" Commit {} marked file(s) ", app.marks.len())
@@ -539,11 +581,23 @@ fn item_color(item: &Item) -> Color {
 }
 
 fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
-    let visible = app.visible_files();
+    let visible = app.file_rows();
     let items: Vec<ListItem> = visible
         .iter()
-        .filter_map(|&i| app.files.get(i))
-        .map(|file| {
+        .filter_map(|row| match row {
+            FileRow::File(i) => app.files.get(*i).map(Ok),
+            FileRow::Changelist(name) => Some(Err(name)),
+        })
+        .map(|row| {
+            let file = match row {
+                Ok(file) => file,
+                Err(name) => {
+                    return ListItem::new(Line::styled(
+                        format!("▸ {name}"),
+                        Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                    ));
+                }
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("{} ", file.item.letter()),
@@ -860,10 +914,7 @@ pub(crate) mod tests {
     #[test]
     fn files_show_their_status_letter_and_the_diff() {
         let mut app = app();
-        app.files = vec![crate::svn::FileStatus {
-            path: "src/a.txt".into(),
-            item: Item::Modified,
-        }];
+        app.files = vec![crate::svn::FileStatus::new("src/a.txt", Item::Modified)];
         app.main = vec!["@@ -1 +1 @@".into(), "-old".into(), "+new".into()];
         let screen = render(&app);
         assert!(screen.contains("M   src/a.txt"));
@@ -873,13 +924,11 @@ pub(crate) mod tests {
     #[test]
     fn marked_files_carry_a_dot_and_the_popup_counts_them() {
         let mut app = app();
-        app.files = vec![crate::svn::FileStatus {
-            path: "a.txt".into(),
-            item: Item::Added,
-        }];
+        app.files = vec![crate::svn::FileStatus::new("a.txt", Item::Added)];
         app.marks.insert("a.txt".into());
         app.popup = Some(Popup::Commit {
             message: "Add a".into(),
+            changelist: None,
         });
         let screen = render(&app);
         assert!(screen.contains("A ● a.txt"));
@@ -953,10 +1002,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.files = ["a.txt", "b.txt"]
             .iter()
-            .map(|p| crate::svn::FileStatus {
-                path: p.to_string(),
-                item: Item::Modified,
-            })
+            .map(|p| crate::svn::FileStatus::new(p.to_string(), Item::Modified))
             .collect();
         app.files_filter = "b".into();
         let screen = render(&app);
@@ -984,10 +1030,7 @@ pub(crate) mod tests {
     fn every_file_shows_in_the_title_without_a_letter() {
         let mut app = app();
         app.all_files = true;
-        app.files = vec![crate::svn::FileStatus {
-            path: "same.txt".into(),
-            item: Item::Normal,
-        }];
+        app.files = vec![crate::svn::FileStatus::new("same.txt", Item::Normal)];
         let screen = render(&app);
         assert!(screen.contains("[2] Files (all)"));
         assert!(screen.contains("│    same.txt"));
@@ -1028,6 +1071,30 @@ pub(crate) mod tests {
         assert!(render(&app).contains("half done"));
         app.popup = Some(Popup::Stash { name: "wip".into() });
         assert!(render(&app).contains("Name: wip▏"));
+    }
+
+    #[test]
+    fn a_changelist_is_a_header_over_its_files() {
+        let mut app = app();
+        let mut a = crate::svn::FileStatus::new("a.txt", Item::Modified);
+        a.changelist = Some("feat".into());
+        app.files = vec![a];
+        let screen = render(&app);
+        assert!(screen.contains("▸ feat"));
+        assert!(screen.contains("M   a.txt"));
+        app.popup = Some(Popup::Changelist {
+            names: vec!["feat".into()],
+            selected: 0,
+            name: "new".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("New changelist: new▏"));
+        assert!(screen.contains("  feat"));
+        app.popup = Some(Popup::Commit {
+            message: String::new(),
+            changelist: Some("feat".into()),
+        });
+        assert!(render(&app).contains("Commit changelist feat"));
     }
 
     #[test]

@@ -131,6 +131,15 @@ pub enum Pending {
     },
 }
 
+/// One row of the Files panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileRow {
+    /// The file at this index of `App::files`.
+    File(usize),
+    /// The header of a changelist, above its files.
+    Changelist(String),
+}
+
 /// The line of the new branch or tag popup that takes the keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyField {
@@ -152,7 +161,18 @@ pub enum CheckoutField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
     /// The commit message being typed.
-    Commit { message: String },
+    Commit {
+        message: String,
+        /// Commit only this changelist.
+        changelist: Option<String>,
+    },
+    /// The changelist the marked files, or the selected one, are put into: one of the
+    /// existing ones, or a typed new name.
+    Changelist {
+        names: Vec<String>,
+        selected: usize,
+        name: String,
+    },
     /// The new log message of a revision being typed.
     Reword { revision: u64, message: String },
     /// A new branch or tag: its name, the log message and where it is copied from.
@@ -1557,7 +1577,7 @@ impl App {
             Ok(files) => self.files = files,
             Err(e) => self.message = Some(e.to_string()),
         }
-        let shown = self.visible_files().len();
+        let shown = self.file_rows().len();
         self.file_selected = self.file_selected.min(shown.saturating_sub(1));
         let files = &self.files;
         self.marks.retain(|m| files.iter().any(|f| &f.path == m));
@@ -1758,22 +1778,67 @@ impl App {
     }
 
     /// The positions in `files` of the files the Files filter lets through.
-    pub fn visible_files(&self) -> Vec<usize> {
+    /// The rows of the Files panel: the files the filter lets through that are in no
+    /// changelist, then a header for each changelist followed by its files.
+    pub fn file_rows(&self) -> Vec<FileRow> {
         let needle = self.files_filter.to_lowercase();
-        (0..self.files.len())
-            .filter(|&i| {
-                self.files
-                    .get(i)
-                    .is_some_and(|f| f.path.to_lowercase().contains(&needle))
-            })
-            .collect()
+        let shown: Vec<(usize, &FileStatus)> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.path.to_lowercase().contains(&needle))
+            .collect();
+        let mut rows: Vec<FileRow> = shown
+            .iter()
+            .filter(|(_, f)| f.changelist.is_none())
+            .map(|&(i, _)| FileRow::File(i))
+            .collect();
+        let names: BTreeSet<&String> = shown
+            .iter()
+            .filter_map(|(_, f)| f.changelist.as_ref())
+            .collect();
+        for name in names {
+            rows.push(FileRow::Changelist(name.clone()));
+            rows.extend(
+                shown
+                    .iter()
+                    .filter(|(_, f)| f.changelist.as_ref() == Some(name))
+                    .map(|&(i, _)| FileRow::File(i)),
+            );
+        }
+        rows
     }
 
     pub fn selected_file(&self) -> Option<&FileStatus> {
-        let visible = self.visible_files();
-        visible
-            .get(self.file_selected)
-            .and_then(|&i| self.files.get(i))
+        match self.file_rows().get(self.file_selected) {
+            Some(FileRow::File(i)) => self.files.get(*i),
+            _ => None,
+        }
+    }
+
+    /// The changelist whose header is selected in the Files panel.
+    fn selected_changelist(&self) -> Option<String> {
+        match self.file_rows().get(self.file_selected) {
+            Some(FileRow::Changelist(name)) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Opens the popup for the changelist of the marked files, or the selected one.
+    fn ask_changelist(&mut self) {
+        if self.focus != Panel::Files || self.targets().is_empty() {
+            return;
+        }
+        let names: BTreeSet<String> = self
+            .files
+            .iter()
+            .filter_map(|f| f.changelist.clone())
+            .collect();
+        self.popup = Some(Popup::Changelist {
+            names: names.into_iter().collect(),
+            selected: 0,
+            name: String::new(),
+        });
     }
 
     /// Fills the main pane for the focused panel's selection.
@@ -2034,7 +2099,7 @@ impl App {
     /// The selected row of the focused list and its number of rows.
     fn selection(&self) -> Option<(usize, usize)> {
         match self.focus {
-            Panel::Files => Some((self.file_selected, self.visible_files().len())),
+            Panel::Files => Some((self.file_selected, self.file_rows().len())),
             Panel::Log => match &self.log_paths {
                 Some(open) => Some((open.selected, open.paths.len())),
                 None => Some((self.log_selected, self.visible_log().len())),
@@ -2143,7 +2208,10 @@ impl App {
 
     fn handle_popup_key(&mut self, popup: Popup, key: KeyEvent) {
         match popup {
-            Popup::Commit { mut message } => {
+            Popup::Commit {
+                mut message,
+                changelist,
+            } => {
                 let new_line = key
                     .modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -2154,7 +2222,7 @@ impl App {
                         if message.trim().is_empty() {
                             self.message = Some("Type a commit message first.".to_string());
                         } else {
-                            self.commit(&message);
+                            self.commit(&message, changelist.as_deref());
                             return;
                         }
                     }
@@ -2164,7 +2232,49 @@ impl App {
                     KeyCode::Char(c) => message.push(c),
                     _ => {}
                 }
-                self.popup = Some(Popup::Commit { message });
+                self.popup = Some(Popup::Commit {
+                    message,
+                    changelist,
+                });
+            }
+            Popup::Changelist {
+                names,
+                mut selected,
+                mut name,
+            } => {
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => {
+                        let chosen = if name.trim().is_empty() {
+                            names.get(selected).cloned()
+                        } else {
+                            Some(name.trim().to_string())
+                        };
+                        match chosen {
+                            Some(chosen) => {
+                                let result = self.svn.changelist(&chosen, &self.targets());
+                                return self.after_change(result);
+                            }
+                            None => self.message = Some("Type a changelist name.".into()),
+                        }
+                    }
+                    KeyCode::Down => {
+                        selected = selected
+                            .saturating_add(1)
+                            .min(names.len().saturating_sub(1))
+                    }
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Backspace => {
+                        name.pop();
+                    }
+                    KeyCode::Char(c) => name.push(c),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Changelist {
+                    names,
+                    selected,
+                    name,
+                });
             }
             Popup::Resolve { path } => {
                 let accept = match key.code {
@@ -2380,7 +2490,11 @@ impl App {
     }
 
     /// Commits the marked files, or every change when nothing is marked.
-    fn commit(&mut self, message: &str) {
+    fn commit(&mut self, message: &str, changelist: Option<&str>) {
+        if let Some(name) = changelist {
+            let result = self.svn.commit_changelist(message, name);
+            return self.after_change(result);
+        }
         let marked: Vec<String> = self.marks.iter().cloned().collect();
         let unversioned: Vec<String> = self
             .files
@@ -2994,10 +3108,16 @@ impl App {
             KeyCode::Char('R') if self.focus == Panel::Info => self.ask_relocate(),
             KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
+                let changelist = match self.focus {
+                    Panel::Files => self.selected_changelist(),
+                    _ => None,
+                };
                 self.popup = Some(Popup::Commit {
                     message: String::new(),
+                    changelist,
                 })
             }
+            KeyCode::Char('v') => self.ask_changelist(),
             KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
             KeyCode::Enter if self.focus == Panel::Branches => self.open_branch_log(),
             KeyCode::Enter if self.focus == Panel::Log && self.log_paths.is_none() => {
@@ -3207,6 +3327,9 @@ impl App {
     /// The keys of the focused panel, for the status line.
     pub fn key_help(&self) -> &'static str {
         match self.popup {
+            Some(Popup::Changelist { .. }) => {
+                return "Up/Down: select  type a new name  Enter: put into the changelist  Esc: cancel";
+            }
             Some(Popup::Commit { .. }) => {
                 return "Enter: commit  Alt-Enter: new line  Esc: cancel";
             }
@@ -3259,7 +3382,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  v: changelist  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
@@ -3390,10 +3513,7 @@ pub(crate) mod tests {
     fn files(app: &mut App) {
         app.files = ["a", "b", "c"]
             .iter()
-            .map(|p| FileStatus {
-                path: p.to_string(),
-                item: Item::Unversioned,
-            })
+            .map(|p| FileStatus::new(p.to_string(), Item::Unversioned))
             .collect();
     }
 
@@ -3494,7 +3614,8 @@ pub(crate) mod tests {
         assert_eq!(
             app.popup,
             Some(Popup::Commit {
-                message: "Fix it\nx".into()
+                message: "Fix it\nx".into(),
+                changelist: None,
             })
         );
         app.handle_key(key(KeyCode::Esc));
@@ -3655,10 +3776,7 @@ pub(crate) mod tests {
 
     fn many_files(app: &mut App, count: usize) {
         app.files = (0..count)
-            .map(|i| FileStatus {
-                path: format!("f{i}"),
-                item: Item::Unversioned,
-            })
+            .map(|i| FileStatus::new(format!("f{i}"), Item::Unversioned))
             .collect();
     }
 
@@ -3751,10 +3869,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.files = ["src/Main.rs", "README.md", "src/lib.rs"]
             .iter()
-            .map(|p| FileStatus {
-                path: p.to_string(),
-                item: Item::Modified,
-            })
+            .map(|p| FileStatus::new(p.to_string(), Item::Modified))
             .collect();
         app.handle_key(key(KeyCode::Char('/')));
         assert!(app.filtering);
@@ -3763,7 +3878,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Backspace));
         assert_eq!(app.files_filter, "SRC/");
         assert!(!app.quit);
-        assert_eq!(app.visible_files(), vec![0, 2]);
+        assert_eq!(app.file_rows(), vec![FileRow::File(0), FileRow::File(2)]);
         app.handle_key(key(KeyCode::Enter));
         assert!(!app.filtering);
         app.handle_key(key(KeyCode::Char('j')));
@@ -3775,7 +3890,7 @@ pub(crate) mod tests {
         assert_eq!(app.targets(), vec!["src/lib.rs".to_string()]);
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.files_filter, "");
-        assert_eq!(app.visible_files().len(), 3);
+        assert_eq!(app.file_rows().len(), 3);
         assert_eq!(app.file_selected, 0);
     }
 
@@ -3800,10 +3915,10 @@ pub(crate) mod tests {
         files(&mut app);
         app.handle_key(key(KeyCode::Char('/')));
         type_text(&mut app, "b");
-        assert_eq!(app.visible_files(), vec![1]);
+        assert_eq!(app.file_rows(), vec![FileRow::File(1)]);
         app.handle_key(key(KeyCode::Esc));
         assert!(!app.filtering);
-        assert_eq!(app.visible_files().len(), 3);
+        assert_eq!(app.file_rows().len(), 3);
     }
 
     #[test]
@@ -3856,20 +3971,14 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("new.txt"), "first\n").unwrap();
         let mut app = App::new(Svn::new(dir.path()));
-        app.files = vec![FileStatus {
-            path: "new.txt".into(),
-            item: Item::Unversioned,
-        }];
+        app.files = vec![FileStatus::new("new.txt", Item::Unversioned)];
         app.show_selected();
         assert_eq!(app.main, vec!["first"]);
         std::fs::write(dir.path().join("new.txt"), "second\n").unwrap();
         app.show_selected();
         assert_eq!(app.main, vec!["first"]);
         app.reload();
-        app.files = vec![FileStatus {
-            path: "new.txt".into(),
-            item: Item::Unversioned,
-        }];
+        app.files = vec![FileStatus::new("new.txt", Item::Unversioned)];
         app.show_selected();
         assert_eq!(app.main, vec!["second"]);
     }
@@ -3877,10 +3986,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_diff_is_not_kept() {
         let mut app = app();
-        app.files = vec![FileStatus {
-            path: "a.txt".into(),
-            item: Item::Modified,
-        }];
+        app.files = vec![FileStatus::new("a.txt", Item::Modified)];
         app.show_selected();
         assert!(app.message.is_some());
         assert!(app.file_views.is_empty());
@@ -4349,10 +4455,7 @@ pub(crate) mod tests {
     #[test]
     fn i_opens_the_ignore_popup_with_the_name_and_its_folder() {
         let mut app = app();
-        app.files = vec![FileStatus {
-            path: "build/out.log".into(),
-            item: Item::Unversioned,
-        }];
+        app.files = vec![FileStatus::new("build/out.log", Item::Unversioned)];
         app.handle_key(key(KeyCode::Char('i')));
         assert_eq!(
             app.popup,
@@ -4383,10 +4486,7 @@ pub(crate) mod tests {
         let mut app = App::new(Svn::new(dir.path()));
         app.files = ["a.txt", "sub", "gone.txt"]
             .iter()
-            .map(|p| FileStatus {
-                path: p.to_string(),
-                item: Item::Normal,
-            })
+            .map(|p| FileStatus::new(p.to_string(), Item::Normal))
             .collect();
         app.handle_key(key(KeyCode::Char('e')));
         assert_eq!(
@@ -4433,10 +4533,7 @@ pub(crate) mod tests {
     #[test]
     fn s_asks_for_a_stash_name_only_with_local_changes_and_a_state_folder() {
         let mut app = app();
-        app.files = vec![FileStatus {
-            path: "a".into(),
-            item: Item::Modified,
-        }];
+        app.files = vec![FileStatus::new("a", Item::Modified)];
         app.handle_key(key(KeyCode::Char('s')));
         assert_eq!(app.popup, None);
         assert_eq!(
@@ -4476,6 +4573,44 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('y')));
         assert!(app.stashes.is_empty());
         assert_eq!(app.main, Vec::<String>::new());
+    }
+
+    #[test]
+    fn changelists_group_the_files_under_headers_and_c_on_one_commits_it() {
+        let mut app = app();
+        let mut b = FileStatus::new("b", Item::Modified);
+        b.changelist = Some("feat".into());
+        app.files = vec![b, FileStatus::new("a", Item::Modified)];
+        assert_eq!(
+            app.file_rows(),
+            vec![
+                FileRow::File(1),
+                FileRow::Changelist("feat".into()),
+                FileRow::File(0)
+            ]
+        );
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Changelist {
+                names: vec!["feat".into()],
+                selected: 0,
+                name: String::new()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_file(), None);
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.popup, None);
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Commit {
+                message: String::new(),
+                changelist: Some("feat".into())
+            })
+        );
     }
 
     #[test]
@@ -4778,14 +4913,8 @@ pub(crate) mod tests {
     fn space_asks_before_switching_and_counts_the_local_changes() {
         let mut app = with_branches();
         app.files = vec![
-            FileStatus {
-                path: "a".into(),
-                item: Item::Modified,
-            },
-            FileStatus {
-                path: "b".into(),
-                item: Item::Unversioned,
-            },
+            FileStatus::new("a", Item::Modified),
+            FileStatus::new("b", Item::Unversioned),
         ];
         app.handle_key(key(KeyCode::Char(' ')));
         assert_eq!(
@@ -4947,10 +5076,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('k')));
         app.handle_key(key(KeyCode::Char(' ')));
         assert_eq!(app.log_marks, BTreeSet::from([4]));
-        app.files = vec![FileStatus {
-            path: "a".into(),
-            item: Item::Modified,
-        }];
+        app.files = vec![FileStatus::new("a", Item::Modified)];
         app.handle_key(key(KeyCode::Char('M')));
         assert_eq!(
             app.message.as_deref(),
@@ -4971,10 +5097,7 @@ pub(crate) mod tests {
     #[test]
     fn shift_m_on_a_branch_checks_the_working_copy_before_counting() {
         let mut app = with_branches();
-        app.files = vec![FileStatus {
-            path: "a".into(),
-            item: Item::Added,
-        }];
+        app.files = vec![FileStatus::new("a", Item::Added)];
         app.handle_key(key(KeyCode::Char('M')));
         assert_eq!(
             app.message.as_deref(),
@@ -5008,10 +5131,7 @@ pub(crate) mod tests {
     #[test]
     fn shift_r_on_a_tree_conflict_steps_aside_for_svns_resolver() {
         let mut app = app();
-        app.files = vec![FileStatus {
-            path: "gone.txt".into(),
-            item: Item::TreeConflict,
-        }];
+        app.files = vec![FileStatus::new("gone.txt", Item::TreeConflict)];
         app.handle_key(key(KeyCode::Char('R')));
         assert_eq!(app.popup, None);
         assert_eq!(

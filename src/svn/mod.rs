@@ -484,6 +484,16 @@ impl Svn {
         self.run(&with_paths(&["commit", "-m", message, "--"], paths))
     }
 
+    /// Commits the changes of the changelist `name`; the changelist is cleared.
+    pub fn commit_changelist(&self, message: &str, name: &str) -> Result<String> {
+        self.run(&["commit", "-m", message, "--changelist", name, "--", "."])
+    }
+
+    /// Puts `paths` into the changelist `name`, out of any other.
+    pub fn changelist(&self, name: &str, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["changelist", "--", name], paths))
+    }
+
     /// The changes of `target` from revision `from` to revision `to`.
     pub fn diff_revisions(&self, from: u64, to: u64, target: &str) -> Result<String> {
         let range = format!("{from}:{to}");

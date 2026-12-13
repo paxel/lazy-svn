@@ -1095,3 +1095,42 @@ fn s_stashes_the_local_changes_and_space_in_the_stash_puts_them_back() {
     let added = app.files.iter().find(|s| s.path == "new.txt").unwrap();
     assert_eq!(added.item, lazy_svn::svn::Item::Added);
 }
+
+#[test]
+fn v_puts_files_into_a_changelist_and_c_on_its_header_commits_only_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.write("b.txt", "b\n");
+    f.svn(&["add", "-q", "a.txt", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a and b"]);
+    f.write("a.txt", "a2\n");
+    f.write("b.txt", "b2\n");
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    select(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char('v'));
+    type_text(&mut app, "feat");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(
+        app.file_rows(),
+        vec![
+            lazy_svn::app::FileRow::File(1),
+            lazy_svn::app::FileRow::Changelist("feat".into()),
+            lazy_svn::app::FileRow::File(0),
+        ]
+    );
+    app.file_selected = 1;
+    press(&mut app, KeyCode::Char('c'));
+    type_text(&mut app, "Change a");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    let left: Vec<&str> = app.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(left, vec!["b.txt"]);
+    assert_eq!(app.files[0].changelist, None);
+}

@@ -48,6 +48,19 @@ impl Item {
 pub struct FileStatus {
     pub path: String,
     pub item: Item,
+    /// The changelist the path is in.
+    pub changelist: Option<String>,
+}
+
+impl FileStatus {
+    /// A path in no changelist.
+    pub fn new(path: impl Into<String>, item: Item) -> Self {
+        FileStatus {
+            path: path.into(),
+            item,
+            changelist: None,
+        }
+    }
 }
 
 /// What `svn info` says about the working copy.
@@ -150,7 +163,17 @@ fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
         } else if externals.contains(&path) {
             continue;
         }
-        files.push(FileStatus { path, item });
+        // Paths in a changelist are listed under it instead of under a target.
+        let changelist = entry
+            .parent()
+            .filter(|p| p.has_tag_name("changelist"))
+            .and_then(|p| p.attribute("name"))
+            .map(str::to_string);
+        files.push(FileStatus {
+            path,
+            item,
+            changelist,
+        });
     }
     Ok(files)
 }
@@ -315,13 +338,16 @@ build
     fn status_shows_property_changes_as_modified() {
         let xml = r#"<status><target path="."><entry path="p"><wc-status item="normal" props="modified" revision="1"/></entry></target></status>"#;
         let files = parse_status(xml).unwrap();
-        assert_eq!(
-            files,
-            vec![FileStatus {
-                path: "p".into(),
-                item: Item::Modified
-            }]
-        );
+        assert_eq!(files, vec![FileStatus::new("p", Item::Modified)]);
+    }
+
+    #[test]
+    fn status_names_the_changelist_of_a_path() {
+        let xml = r#"<status><target path="."><entry path="b"><wc-status item="modified" props="none" revision="1"/></entry></target><changelist name="feat"><entry path="a"><wc-status item="modified" props="none" revision="1"/></entry></changelist></status>"#;
+        let files = parse_status(xml).unwrap();
+        assert_eq!(files[0], FileStatus::new("b", Item::Modified));
+        assert_eq!(files[1].path, "a");
+        assert_eq!(files[1].changelist.as_deref(), Some("feat"));
     }
 
     #[test]
@@ -337,18 +363,9 @@ build
         assert_eq!(
             files,
             vec![
-                FileStatus {
-                    path: ".".into(),
-                    item: Item::Normal
-                },
-                FileStatus {
-                    path: "a.txt".into(),
-                    item: Item::Modified
-                },
-                FileStatus {
-                    path: "ext".into(),
-                    item: Item::External
-                },
+                FileStatus::new(".", Item::Normal),
+                FileStatus::new("a.txt", Item::Modified),
+                FileStatus::new("ext", Item::External),
             ]
         );
         assert_eq!(Item::Normal.letter(), ' ');
