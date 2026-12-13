@@ -68,6 +68,8 @@ pub enum Panel {
     /// The project's branches and tags, in two tabs.
     Branches,
     Log,
+    /// lazysvn's own stash of local changes.
+    Stash,
     /// The command log under the main pane; Tab passes it by.
     Commands,
 }
@@ -79,6 +81,7 @@ impl Panel {
             Panel::Files => "Files",
             Panel::Branches => "Branches",
             Panel::Log => "Log",
+            Panel::Stash => "Stash",
             Panel::Commands => "Command log",
         }
     }
@@ -88,17 +91,19 @@ impl Panel {
             Panel::Info => Panel::Files,
             Panel::Files => Panel::Branches,
             Panel::Branches => Panel::Log,
-            Panel::Log | Panel::Commands => Panel::Info,
+            Panel::Log => Panel::Stash,
+            Panel::Stash | Panel::Commands => Panel::Info,
         }
     }
 
     fn previous(self) -> Panel {
         match self {
-            Panel::Info => Panel::Log,
+            Panel::Info => Panel::Stash,
             Panel::Files => Panel::Info,
             Panel::Branches => Panel::Files,
             Panel::Log => Panel::Branches,
-            Panel::Commands => Panel::Log,
+            Panel::Stash => Panel::Log,
+            Panel::Commands => Panel::Stash,
         }
     }
 }
@@ -114,12 +119,25 @@ pub enum Pending {
     Update,
     /// `svn switch url`: the working copy moves to another branch or tag.
     Switch { url: String },
+    /// `svn patch file`: applies a patch file to the working copy.
+    Patch { file: String },
+    /// Deletes a stash's patch file.
+    DropStash { file: std::path::PathBuf },
     /// `svn merge -c -revision source target`: takes a revision's changes back.
     Undo {
         revision: u64,
         source: String,
         target: String,
     },
+}
+
+/// One row of the Files panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileRow {
+    /// The file at this index of `App::files`.
+    File(usize),
+    /// The header of a changelist, above its files.
+    Changelist(String),
 }
 
 /// The line of the new branch or tag popup that takes the keys.
@@ -143,7 +161,18 @@ pub enum CheckoutField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
     /// The commit message being typed.
-    Commit { message: String },
+    Commit {
+        message: String,
+        /// Commit only this changelist.
+        changelist: Option<String>,
+    },
+    /// The changelist the marked files, or the selected one, are put into: one of the
+    /// existing ones, or a typed new name.
+    Changelist {
+        names: Vec<String>,
+        selected: usize,
+        name: String,
+    },
     /// The new log message of a revision being typed.
     Reword { revision: u64, message: String },
     /// A new branch or tag: its name, the log message and where it is copied from.
@@ -203,6 +232,16 @@ pub enum Popup {
         selected: usize,
         /// The name of a new property being typed.
         new_name: Option<String>,
+    },
+    /// The comment of a lock on `paths` being typed.
+    Lock { paths: Vec<String>, comment: String },
+    /// The name of a new stash of the local changes being typed.
+    Stash { name: String },
+    /// The patch file to write the local changes to, or to apply.
+    Patch {
+        /// Write the marked files' changes, or all of them; otherwise apply the file.
+        write: bool,
+        path: String,
     },
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
@@ -395,6 +434,9 @@ pub struct App {
     /// The Branches panel shows its third tab, the repository browser.
     pub browsing: bool,
     pub browse: crate::browse::Browse,
+    /// The working copy's stashes, newest first.
+    pub stashes: Vec<crate::stash::Shelf>,
+    pub stash_selected: usize,
     /// The revisions of the open branch's log not merged into the working copy yet.
     pub eligible: BTreeSet<u64>,
     /// Revisions of the open branch's log marked with Space, to merge together.
@@ -463,6 +505,8 @@ impl App {
             branches_loading: None,
             browsing: false,
             browse: crate::browse::Browse::default(),
+            stashes: Vec::new(),
+            stash_selected: 0,
             eligible: BTreeSet::new(),
             log_marks: BTreeSet::new(),
             saved_history: None,
@@ -1026,6 +1070,7 @@ impl App {
         self.log_store = self.open_log_store();
         self.load_stored_log();
         self.read_branches();
+        self.read_stashes();
         self.browse.read = false;
         if self.browsing {
             self.read_browse();
@@ -1052,7 +1097,11 @@ impl App {
                     .map_err(|e| e.to_string())
             };
             let lists = BranchLists {
-                branches: read(BranchTab::Branches),
+                // Trunk is listed first, so the working copy can be switched back to it.
+                branches: read(BranchTab::Branches).map(|mut names| {
+                    names.insert(0, crate::branches::TRUNK.to_string());
+                    names
+                }),
                 tags: read(BranchTab::Tags),
             };
             // The receiver is gone when a reload started over.
@@ -1118,7 +1167,36 @@ impl App {
     fn selected_branch_url(&self) -> Option<String> {
         let root = self.branch_root.as_ref()?;
         let name = self.branch_names().get(self.branch_selected)?;
-        Some(crate::branches::url_of(root, self.branch_tab, name))
+        Some(if self.on_trunk_row() {
+            format!("{root}/{}", crate::branches::TRUNK)
+        } else {
+            crate::branches::url_of(root, self.branch_tab, name)
+        })
+    }
+
+    /// Whether the selection is on the trunk row, the first of the Branches tab.
+    fn on_trunk_row(&self) -> bool {
+        !self.browsing
+            && self.branch_tab == BranchTab::Branches
+            && self.branch_selected == 0
+            && self
+                .branch_names()
+                .first()
+                .is_some_and(|n| n == crate::branches::TRUNK)
+    }
+
+    /// The selected branch or tag as the messages name it: `branches/fix`, `trunk`.
+    fn selected_branch_label(&self) -> String {
+        let name = self
+            .branch_names()
+            .get(self.branch_selected)
+            .cloned()
+            .unwrap_or_default();
+        if self.on_trunk_row() {
+            name
+        } else {
+            format!("{}/{name}", self.branch_tab.folder())
+        }
     }
 
     /// How many files have local changes; unversioned files and externals do not count.
@@ -1134,21 +1212,14 @@ impl App {
         let Some(url) = self.selected_branch_target() else {
             return;
         };
-        let name = self
-            .branch_names()
-            .get(self.branch_selected)
-            .cloned()
-            .unwrap_or_default();
+        let label = self.selected_branch_label();
         let along = match self.local_changes() {
             0 => "No local changes.".to_string(),
             1 => "1 local change goes along.".to_string(),
             n => format!("{n} local changes go along."),
         };
         self.popup = Some(Popup::Confirm {
-            question: format!(
-                "Switch the working copy to {}/{name}? {along}",
-                self.branch_tab.folder()
-            ),
+            question: format!("Switch the working copy to {label}? {along}"),
             action: Pending::Switch { url },
         });
     }
@@ -1198,6 +1269,9 @@ impl App {
     /// Asks for the log message of deleting the selected branch. Tags are never deleted,
     /// nor the branch the working copy is on.
     fn ask_delete_branch(&mut self) {
+        if self.on_trunk_row() {
+            return;
+        }
         if self.branch_tab == BranchTab::Tags {
             self.message = Some("Tags cannot be deleted from lazysvn.".to_string());
             return;
@@ -1373,17 +1447,18 @@ impl App {
         let Some(url) = self.selected_branch_url() else {
             return;
         };
-        let name = self
-            .branch_names()
-            .get(self.branch_selected)
-            .cloned()
-            .unwrap_or_default();
-        let source = self.selected_branch_target();
+        let label = self.selected_branch_label();
+        // Trunk's log is only shown: nothing is merged from it.
+        let source = if self.on_trunk_row() {
+            None
+        } else {
+            self.selected_branch_target()
+        };
         self.open_log(LogTarget {
             merge_source: source.clone(),
             arg: url,
             wc_path: None,
-            label: format!("{}/{name}", self.branch_tab.folder()),
+            label,
         });
         if let Some(source) = source {
             match self.svn.eligible(&source) {
@@ -1435,6 +1510,9 @@ impl App {
 
     /// Asks before merging the selected branch, naming how many revisions come in.
     fn ask_merge_branch(&mut self) {
+        if self.on_trunk_row() {
+            return;
+        }
         let Some(source) = self.selected_branch_target() else {
             return;
         };
@@ -1498,10 +1576,20 @@ impl App {
             self.svn.status()
         };
         match files {
-            Ok(files) => self.files = files,
+            Ok(mut files) => {
+                // svn keeps a file that needs a lock read-only until it is locked.
+                for file in files
+                    .iter_mut()
+                    .filter(|f| f.lock.is_none() && f.item != Item::Unversioned)
+                {
+                    file.needs_lock = std::fs::metadata(self.svn.dir().join(&file.path))
+                        .is_ok_and(|m| m.is_file() && m.permissions().readonly());
+                }
+                self.files = files;
+            }
             Err(e) => self.message = Some(e.to_string()),
         }
-        let shown = self.visible_files().len();
+        let shown = self.file_rows().len();
         self.file_selected = self.file_selected.min(shown.saturating_sub(1));
         let files = &self.files;
         self.marks.retain(|m| files.iter().any(|f| &f.path == m));
@@ -1702,22 +1790,67 @@ impl App {
     }
 
     /// The positions in `files` of the files the Files filter lets through.
-    pub fn visible_files(&self) -> Vec<usize> {
+    /// The rows of the Files panel: the files the filter lets through that are in no
+    /// changelist, then a header for each changelist followed by its files.
+    pub fn file_rows(&self) -> Vec<FileRow> {
         let needle = self.files_filter.to_lowercase();
-        (0..self.files.len())
-            .filter(|&i| {
-                self.files
-                    .get(i)
-                    .is_some_and(|f| f.path.to_lowercase().contains(&needle))
-            })
-            .collect()
+        let shown: Vec<(usize, &FileStatus)> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.path.to_lowercase().contains(&needle))
+            .collect();
+        let mut rows: Vec<FileRow> = shown
+            .iter()
+            .filter(|(_, f)| f.changelist.is_none())
+            .map(|&(i, _)| FileRow::File(i))
+            .collect();
+        let names: BTreeSet<&String> = shown
+            .iter()
+            .filter_map(|(_, f)| f.changelist.as_ref())
+            .collect();
+        for name in names {
+            rows.push(FileRow::Changelist(name.clone()));
+            rows.extend(
+                shown
+                    .iter()
+                    .filter(|(_, f)| f.changelist.as_ref() == Some(name))
+                    .map(|&(i, _)| FileRow::File(i)),
+            );
+        }
+        rows
     }
 
     pub fn selected_file(&self) -> Option<&FileStatus> {
-        let visible = self.visible_files();
-        visible
-            .get(self.file_selected)
-            .and_then(|&i| self.files.get(i))
+        match self.file_rows().get(self.file_selected) {
+            Some(FileRow::File(i)) => self.files.get(*i),
+            _ => None,
+        }
+    }
+
+    /// The changelist whose header is selected in the Files panel.
+    fn selected_changelist(&self) -> Option<String> {
+        match self.file_rows().get(self.file_selected) {
+            Some(FileRow::Changelist(name)) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Opens the popup for the changelist of the marked files, or the selected one.
+    fn ask_changelist(&mut self) {
+        if self.focus != Panel::Files || self.targets().is_empty() {
+            return;
+        }
+        let names: BTreeSet<String> = self
+            .files
+            .iter()
+            .filter_map(|f| f.changelist.clone())
+            .collect();
+        self.popup = Some(Popup::Changelist {
+            names: names.into_iter().collect(),
+            selected: 0,
+            name: String::new(),
+        });
     }
 
     /// Fills the main pane for the focused panel's selection.
@@ -1727,6 +1860,7 @@ impl App {
             Panel::Files => self.file_view(),
             Panel::Log if self.log_paths.is_some() => self.path_view(),
             Panel::Log => self.compare_view().unwrap_or_else(|| self.log_view()),
+            Panel::Stash => self.stash_view(),
             Panel::Commands => self
                 .command_lines()
                 .get(self.command_selected)
@@ -1963,7 +2097,8 @@ impl App {
         };
         match text {
             Ok(text) => {
-                let view: Vec<String> = text.lines().map(str::to_string).collect();
+                let mut view: Vec<String> = self.lock_lines(&file);
+                view.extend(text.lines().map(str::to_string));
                 self.file_views.insert(file.path, view.clone());
                 view
             }
@@ -1974,14 +2109,54 @@ impl App {
         }
     }
 
+    /// What the main pane says about the lock of `file`, above its content: the
+    /// repository's lock, whoever holds it, for a file that is locked or needs a lock.
+    fn lock_lines(&mut self, file: &FileStatus) -> Vec<String> {
+        if file.lock.is_none() && !file.needs_lock {
+            return Vec::new();
+        }
+        let line = match self.svn.repository_lock(&file.path) {
+            Ok(Some(lock)) if lock.comment.is_empty() => format!("Locked by {}.", lock.owner),
+            Ok(Some(lock)) => format!("Locked by {}: {}", lock.owner, lock.comment),
+            Ok(None) => "Not locked; svn:needs-lock asks for a lock (K) before editing.".into(),
+            Err(e) => format!("The lock cannot be read: {}", e.to_string().trim()),
+        };
+        vec![line, String::new()]
+    }
+
+    /// Locks the marked files, or the selected one, after a popup for the comment; when
+    /// this working copy holds the lock of every one of them, gives the locks back.
+    fn toggle_lock(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let paths = self.targets();
+        if paths.is_empty() {
+            return;
+        }
+        let all_locked = paths
+            .iter()
+            .all(|p| self.files.iter().any(|f| &f.path == p && f.lock.is_some()));
+        if all_locked {
+            let result = self.svn.unlock(&paths);
+            self.after_change(result);
+        } else {
+            self.popup = Some(Popup::Lock {
+                paths,
+                comment: String::new(),
+            });
+        }
+    }
+
     /// The selected row of the focused list and its number of rows.
     fn selection(&self) -> Option<(usize, usize)> {
         match self.focus {
-            Panel::Files => Some((self.file_selected, self.visible_files().len())),
+            Panel::Files => Some((self.file_selected, self.file_rows().len())),
             Panel::Log => match &self.log_paths {
                 Some(open) => Some((open.selected, open.paths.len())),
                 None => Some((self.log_selected, self.visible_log().len())),
             },
+            Panel::Stash => Some((self.stash_selected, self.stashes.len())),
             Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
             Panel::Branches if self.browsing => {
                 Some((self.browse.selected, self.browse.shown().len()))
@@ -2015,6 +2190,7 @@ impl App {
                     self.load_log_page();
                 }
             }
+            Panel::Stash => self.stash_selected = index,
             Panel::Commands => self.command_selected = index,
             Panel::Branches if self.browsing => self.browse.selected = index,
             Panel::Branches => self.branch_selected = index,
@@ -2042,6 +2218,7 @@ impl App {
         let area = match self.focus {
             Panel::Files => self.areas.files,
             Panel::Log => self.areas.log,
+            Panel::Stash => self.areas.stash,
             Panel::Commands => self.areas.commands,
             Panel::Branches => self.areas.branches,
             Panel::Info => self.areas.info,
@@ -2083,7 +2260,10 @@ impl App {
 
     fn handle_popup_key(&mut self, popup: Popup, key: KeyEvent) {
         match popup {
-            Popup::Commit { mut message } => {
+            Popup::Commit {
+                mut message,
+                changelist,
+            } => {
                 let new_line = key
                     .modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
@@ -2094,7 +2274,7 @@ impl App {
                         if message.trim().is_empty() {
                             self.message = Some("Type a commit message first.".to_string());
                         } else {
-                            self.commit(&message);
+                            self.commit(&message, changelist.as_deref());
                             return;
                         }
                     }
@@ -2104,7 +2284,49 @@ impl App {
                     KeyCode::Char(c) => message.push(c),
                     _ => {}
                 }
-                self.popup = Some(Popup::Commit { message });
+                self.popup = Some(Popup::Commit {
+                    message,
+                    changelist,
+                });
+            }
+            Popup::Changelist {
+                names,
+                mut selected,
+                mut name,
+            } => {
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => {
+                        let chosen = if name.trim().is_empty() {
+                            names.get(selected).cloned()
+                        } else {
+                            Some(name.trim().to_string())
+                        };
+                        match chosen {
+                            Some(chosen) => {
+                                let result = self.svn.changelist(&chosen, &self.targets());
+                                return self.after_change(result);
+                            }
+                            None => self.message = Some("Type a changelist name.".into()),
+                        }
+                    }
+                    KeyCode::Down => {
+                        selected = selected
+                            .saturating_add(1)
+                            .min(names.len().saturating_sub(1))
+                    }
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Backspace => {
+                        name.pop();
+                    }
+                    KeyCode::Char(c) => name.push(c),
+                    _ => {}
+                }
+                self.popup = Some(Popup::Changelist {
+                    names,
+                    selected,
+                    name,
+                });
             }
             Popup::Resolve { path } => {
                 let accept = match key.code {
@@ -2178,6 +2400,29 @@ impl App {
                     self.after_change(result);
                 }
                 Typed::Edited => self.popup = Some(Popup::Ignore { folder, pattern }),
+            },
+            Popup::Lock { paths, mut comment } => match type_into(&mut comment, key) {
+                Typed::Esc => {}
+                Typed::Enter => {
+                    let result = self.svn.lock(comment.trim(), &paths);
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::Lock { paths, comment }),
+            },
+            Popup::Stash { mut name } => match type_into(&mut name, key) {
+                Typed::Esc => {}
+                Typed::Enter => self.stash(&name),
+                Typed::Edited => self.popup = Some(Popup::Stash { name }),
+            },
+            Popup::Patch { write, mut path } => match type_into(&mut path, key) {
+                Typed::Esc => {}
+                Typed::Enter if path.trim().is_empty() => {
+                    self.message = Some("Type the patch file's path first.".into());
+                    self.popup = Some(Popup::Patch { write, path });
+                }
+                Typed::Enter if write => self.write_patch(path.trim()),
+                Typed::Enter => self.preview_patch(path.trim()),
+                Typed::Edited => self.popup = Some(Popup::Patch { write, path }),
             },
             Popup::Rename { from, mut to } => match type_into(&mut to, key) {
                 Typed::Esc => {}
@@ -2305,7 +2550,11 @@ impl App {
     }
 
     /// Commits the marked files, or every change when nothing is marked.
-    fn commit(&mut self, message: &str) {
+    fn commit(&mut self, message: &str, changelist: Option<&str>) {
+        if let Some(name) = changelist {
+            let result = self.svn.commit_changelist(message, name);
+            return self.after_change(result);
+        }
         let marked: Vec<String> = self.marks.iter().cloned().collect();
         let unversioned: Vec<String> = self
             .files
@@ -2365,6 +2614,246 @@ impl App {
         }
         let result = action(&self.svn, &paths);
         self.after_change(result);
+    }
+
+    /// The stash folder of this working copy; `None` without a state folder.
+    fn stash_dir(&self) -> Option<std::path::PathBuf> {
+        let dir = self.svn.dir();
+        let wc = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        Some(crate::stash::dir(self.state_dir.as_ref()?, &wc))
+    }
+
+    /// Reads the stashes of the working copy again.
+    fn read_stashes(&mut self) {
+        self.stashes = self
+            .stash_dir()
+            .map(|dir| crate::stash::list(&dir))
+            .unwrap_or_default();
+        self.stash_selected = self
+            .stash_selected
+            .min(self.stashes.len().saturating_sub(1));
+    }
+
+    /// Opens the popup for the name of a new stash, when there is anything to stash.
+    fn ask_stash(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        if self.state_dir.is_none() {
+            self.message = Some("No state folder to keep a stash in.".to_string());
+        } else if self.local_changes() == 0 {
+            self.message = Some("No local changes to stash.".to_string());
+        } else {
+            self.popup = Some(Popup::Stash {
+                name: String::new(),
+            });
+        }
+    }
+
+    /// Saves the changes of the marked files, or all local changes, as a stash named
+    /// `name`, then reverts them. Added files are removed, as svn leaves them behind.
+    fn stash(&mut self, name: &str) {
+        let Some(dir) = self.stash_dir() else {
+            return;
+        };
+        let paths: Vec<String> = self.marks.iter().cloned().collect();
+        // svn's patch of a copy or a move cannot be applied back: its files would be lost.
+        let moved = self
+            .files
+            .iter()
+            .any(|f| f.copied && (paths.is_empty() || paths.contains(&f.path)));
+        if moved {
+            self.message = Some(
+                "Moved or copied files cannot be stashed: commit or revert them first.".to_string(),
+            );
+            return;
+        }
+        let patch = match self.svn.diff_git(&paths) {
+            Ok(patch) if patch.trim().is_empty() => {
+                self.message = Some("No local changes to stash.".to_string());
+                return;
+            }
+            Ok(patch) => patch,
+            Err(e) => {
+                self.message = Some(e.to_string());
+                return;
+            }
+        };
+        let name = if name.trim().is_empty() {
+            "stash"
+        } else {
+            name.trim()
+        };
+        if let Err(e) = crate::stash::save(&dir, name, &patch) {
+            self.message = Some(format!("Cannot save the stash: {e}"));
+            return;
+        }
+        let mut added: Vec<String> = self
+            .files
+            .iter()
+            .filter(|f| f.item == Item::Added && (paths.is_empty() || paths.contains(&f.path)))
+            .map(|f| f.path.clone())
+            .collect();
+        let targets = if paths.is_empty() {
+            vec![".".to_string()]
+        } else {
+            paths
+        };
+        let result = self.svn.revert(&targets);
+        if result.is_ok() {
+            // Deepest first, so a folder is empty once its files are gone; a folder that
+            // still holds anything stays.
+            added.sort();
+            for path in added.iter().rev() {
+                let path = self.svn.dir().join(path);
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        self.marks.clear();
+        self.after_change(result);
+        if self.message.is_none() {
+            self.message = Some(format!("Stashed as {name}."));
+        }
+    }
+
+    /// Puts the selected stash back with `svn patch` and drops it; a stash whose
+    /// changes did not all apply is kept.
+    fn unshelve(&mut self) {
+        let Some(shelf) = self.stashes.get(self.stash_selected).cloned() else {
+            return;
+        };
+        let file = shelf.file.display().to_string();
+        let result = self.svn.patch(&file, self.patch_strip(), false);
+        // A conflict (`C`), a rejected hunk or a skipped path: the output is in English.
+        let partial = result.as_ref().is_ok_and(|out| {
+            out.lines().any(|l| {
+                l.starts_with("C ")
+                    || l.starts_with("Skipped")
+                    || l.contains("rejected hunk")
+                    || l.starts_with("svn: ")
+            })
+        });
+        let applied = result.is_ok();
+        self.after_change(result);
+        if partial {
+            self.message = Some(format!(
+                "Not every change of {} applied: the stash is kept.",
+                shelf.name
+            ));
+        } else if applied && let Err(e) = std::fs::remove_file(&shelf.file) {
+            self.message = Some(format!("Cannot drop the stash: {e}"));
+        }
+        self.read_stashes();
+        self.show_selected();
+    }
+
+    /// Asks before deleting the selected stash.
+    fn ask_drop_stash(&mut self) {
+        if let Some(shelf) = self.stashes.get(self.stash_selected) {
+            self.popup = Some(Popup::Confirm {
+                question: format!("Drop the stash {}? Its changes are lost.", shelf.name),
+                action: Pending::DropStash {
+                    file: shelf.file.clone(),
+                },
+            });
+        }
+    }
+
+    /// The selected stash's patch.
+    fn stash_view(&self) -> Vec<String> {
+        self.stashes
+            .get(self.stash_selected)
+            .map(|shelf| match std::fs::read_to_string(&shelf.file) {
+                Ok(text) => text.lines().map(str::to_string).collect(),
+                Err(e) => vec![format!("Cannot read {}: {e}", shelf.file.display())],
+            })
+            .unwrap_or_default()
+    }
+
+    /// Opens the popup for a patch file to write or to apply, filled in with a file
+    /// named like the working copy next to it.
+    fn ask_patch(&mut self, write: bool) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let dir = self.svn.dir();
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "changes".to_string());
+        let path = self.checkout_base().join(format!("{name}.patch"));
+        self.popup = Some(Popup::Patch {
+            write,
+            path: path.display().to_string(),
+        });
+    }
+
+    /// How many folders `svn patch` leaves out of a git-format patch's paths: svn writes
+    /// them from the repository root, so the working copy's own path, `trunk/sub` for
+    /// a checkout of `^/trunk/sub`.
+    fn patch_strip(&self) -> usize {
+        self.info
+            .as_ref()
+            .map(|i| {
+                i.relative_url
+                    .trim_start_matches('^')
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .count()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A typed path, relative to the working copy unless it is absolute.
+    fn wc_relative(&self, path: &str) -> std::path::PathBuf {
+        self.svn.dir().join(path)
+    }
+
+    /// Writes the changes of the marked files, or all local changes, to `path` as a patch.
+    fn write_patch(&mut self, path: &str) {
+        let paths: Vec<String> = self.marks.iter().cloned().collect();
+        let diff = match self.svn.diff_git(&paths) {
+            Ok(diff) => diff,
+            Err(e) => {
+                self.message = Some(e.to_string());
+                return;
+            }
+        };
+        if diff.trim().is_empty() {
+            self.message = Some("No local changes to write.".to_string());
+            return;
+        }
+        let file = self.wc_relative(path);
+        self.message = Some(match std::fs::write(&file, diff) {
+            Ok(()) => format!("Patch written to {}.", file.display()),
+            Err(e) => format!("Cannot write {}: {e}", file.display()),
+        });
+    }
+
+    /// Shows what the patch `path` would change in the main pane, and asks before
+    /// applying it.
+    fn preview_patch(&mut self, path: &str) {
+        let file = self.wc_relative(path).display().to_string();
+        match self.svn.patch(&file, self.patch_strip(), true) {
+            Ok(output) => {
+                self.main = if output.trim().is_empty() {
+                    vec!["The patch changes nothing here.".to_string()]
+                } else {
+                    output.lines().map(str::to_string).collect()
+                };
+                self.main_scroll = 0;
+                self.popup = Some(Popup::Confirm {
+                    question: format!("Apply {file}? The main pane shows what it changes."),
+                    action: Pending::Patch { file },
+                });
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
     }
 
     fn ask_revert(&mut self) {
@@ -2472,6 +2961,15 @@ impl App {
             Pending::Switch { url } => self.svn.switch(url),
             Pending::Update => self.svn.update(),
             Pending::MergeBranch { source } => self.svn.merge(source),
+            Pending::Patch { file } => self.svn.patch(file, self.patch_strip(), false),
+            Pending::DropStash { file } => {
+                if let Err(e) = std::fs::remove_file(file) {
+                    self.message = Some(format!("Cannot drop the stash: {e}"));
+                }
+                self.read_stashes();
+                self.show_selected();
+                return;
+            }
             Pending::Undo {
                 revision,
                 source,
@@ -2655,7 +3153,8 @@ impl App {
             KeyCode::Char('2') => self.focus(Panel::Files),
             KeyCode::Char('3') => self.focus(Panel::Branches),
             KeyCode::Char('4') => self.focus(Panel::Log),
-            KeyCode::Char('5') if self.show_commands => self.focus(Panel::Commands),
+            KeyCode::Char('5') => self.focus(Panel::Stash),
+            KeyCode::Char('6') if self.show_commands => self.focus(Panel::Commands),
             KeyCode::Char(']') => self.cycle_branch_tab(true),
             KeyCode::Char('[') => self.cycle_branch_tab(false),
             KeyCode::Char('@') => self.toggle_commands(),
@@ -2665,6 +3164,9 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') if self.focus == Panel::Branches => self.ask_switch_branch(),
+            KeyCode::Char(' ') if self.focus == Panel::Stash => self.unshelve(),
+            KeyCode::Char('d') if self.focus == Panel::Stash => self.ask_drop_stash(),
+            KeyCode::Char('s') => self.ask_stash(),
             KeyCode::Char(' ') if self.focus == Panel::Log && self.merge_source().is_some() => {
                 self.toggle_log_mark()
             }
@@ -2680,6 +3182,8 @@ impl App {
             KeyCode::Char('m') => self.ask_rename(),
             KeyCode::Char('i') => self.ask_ignore(),
             KeyCode::Char('p') => self.ask_properties(),
+            KeyCode::Char('P') => self.ask_patch(true),
+            KeyCode::Char('F') => self.ask_patch(false),
             KeyCode::Char('L') => self.open_history(),
             KeyCode::Char('b') => self.blame(),
             KeyCode::Char('W') => self.mark_base(),
@@ -2695,10 +3199,17 @@ impl App {
             KeyCode::Char('R') if self.focus == Panel::Info => self.ask_relocate(),
             KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
+                let changelist = match self.focus {
+                    Panel::Files => self.selected_changelist(),
+                    _ => None,
+                };
                 self.popup = Some(Popup::Commit {
                     message: String::new(),
+                    changelist,
                 })
             }
+            KeyCode::Char('v') => self.ask_changelist(),
+            KeyCode::Char('K') => self.toggle_lock(),
             KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
             KeyCode::Enter if self.focus == Panel::Branches => self.open_branch_log(),
             KeyCode::Enter if self.focus == Panel::Log && self.log_paths.is_none() => {
@@ -2739,7 +3250,7 @@ impl App {
             Panel::Files => Some(&mut self.files_filter),
             Panel::Log if self.log_paths.is_some() => None,
             Panel::Log => Some(&mut self.log_filter),
-            Panel::Info | Panel::Branches | Panel::Commands => None,
+            Panel::Info | Panel::Branches | Panel::Stash | Panel::Commands => None,
         }
     }
 
@@ -2759,7 +3270,7 @@ impl App {
             Panel::Files => self.file_selected = 0,
             Panel::Log if back => {}
             Panel::Log => self.log_selected = 0,
-            Panel::Info | Panel::Branches | Panel::Commands => {}
+            Panel::Info | Panel::Branches | Panel::Stash | Panel::Commands => {}
         }
         self.show_selected();
     }
@@ -2859,6 +3370,7 @@ impl App {
             (Panel::Files, areas.files),
             (Panel::Branches, areas.branches),
             (Panel::Log, areas.log),
+            (Panel::Stash, areas.stash),
             (Panel::Commands, areas.commands),
         ]
         .into_iter()
@@ -2907,6 +3419,9 @@ impl App {
     /// The keys of the focused panel, for the status line.
     pub fn key_help(&self) -> &'static str {
         match self.popup {
+            Some(Popup::Changelist { .. }) => {
+                return "Up/Down: select  type a new name  Enter: put into the changelist  Esc: cancel";
+            }
             Some(Popup::Commit { .. }) => {
                 return "Enter: commit  Alt-Enter: new line  Esc: cancel";
             }
@@ -2919,6 +3434,10 @@ impl App {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::Lock { .. }) => return "type a comment  Enter: lock  Esc: cancel",
+            Some(Popup::Stash { .. }) => return "type a name  Enter: stash and revert  Esc: cancel",
+            Some(Popup::Patch { write: true, .. }) => return "Enter: write the patch  Esc: cancel",
+            Some(Popup::Patch { .. }) => return "Enter: show what it changes  Esc: cancel",
             Some(Popup::DeleteBranch { .. }) => return "Enter: delete the branch  Esc: cancel",
             Some(Popup::Relocate { .. }) => return "Enter: relocate  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
@@ -2956,7 +3475,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  v: changelist  K: lock/unlock  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
@@ -2968,7 +3487,7 @@ impl App {
                 "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
             }
             Panel::Info => {
-                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
+                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-6: panel  r: reload"
             }
             Panel::Branches if self.browsing => {
                 "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out  I: import  p: properties"
@@ -2976,6 +3495,7 @@ impl App {
             Panel::Branches => {
                 "[/]: tabs  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
             }
+            Panel::Stash => "j/k: select  Space: put back and drop  d: drop  s in Files: stash",
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
@@ -3009,7 +3529,11 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Panel::Stash);
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Info);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Panel::Stash);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::BackTab));
@@ -3082,10 +3606,7 @@ pub(crate) mod tests {
     fn files(app: &mut App) {
         app.files = ["a", "b", "c"]
             .iter()
-            .map(|p| FileStatus {
-                path: p.to_string(),
-                item: Item::Unversioned,
-            })
+            .map(|p| FileStatus::new(p.to_string(), Item::Unversioned))
             .collect();
     }
 
@@ -3186,7 +3707,8 @@ pub(crate) mod tests {
         assert_eq!(
             app.popup,
             Some(Popup::Commit {
-                message: "Fix it\nx".into()
+                message: "Fix it\nx".into(),
+                changelist: None,
             })
         );
         app.handle_key(key(KeyCode::Esc));
@@ -3347,10 +3869,7 @@ pub(crate) mod tests {
 
     fn many_files(app: &mut App, count: usize) {
         app.files = (0..count)
-            .map(|i| FileStatus {
-                path: format!("f{i}"),
-                item: Item::Unversioned,
-            })
+            .map(|i| FileStatus::new(format!("f{i}"), Item::Unversioned))
             .collect();
     }
 
@@ -3377,12 +3896,12 @@ pub(crate) mod tests {
         let mut app = app();
         many_files(&mut app, 30);
         app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30), true);
-        // The Files panel is 10 rows high: 8 inside the border, half of it 4.
+        // The Files panel is 8 rows high: 6 inside the border, half of it 3.
         app.handle_key(ctrl('d'));
-        assert_eq!(app.file_selected, 4);
+        assert_eq!(app.file_selected, 3);
         app.handle_key(ctrl('d'));
         app.handle_key(ctrl('u'));
-        assert_eq!(app.file_selected, 4);
+        assert_eq!(app.file_selected, 3);
         assert!(app.marks.is_empty());
         assert!(!app.quit);
     }
@@ -3443,10 +3962,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.files = ["src/Main.rs", "README.md", "src/lib.rs"]
             .iter()
-            .map(|p| FileStatus {
-                path: p.to_string(),
-                item: Item::Modified,
-            })
+            .map(|p| FileStatus::new(p.to_string(), Item::Modified))
             .collect();
         app.handle_key(key(KeyCode::Char('/')));
         assert!(app.filtering);
@@ -3455,7 +3971,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Backspace));
         assert_eq!(app.files_filter, "SRC/");
         assert!(!app.quit);
-        assert_eq!(app.visible_files(), vec![0, 2]);
+        assert_eq!(app.file_rows(), vec![FileRow::File(0), FileRow::File(2)]);
         app.handle_key(key(KeyCode::Enter));
         assert!(!app.filtering);
         app.handle_key(key(KeyCode::Char('j')));
@@ -3467,7 +3983,7 @@ pub(crate) mod tests {
         assert_eq!(app.targets(), vec!["src/lib.rs".to_string()]);
         app.handle_key(key(KeyCode::Esc));
         assert_eq!(app.files_filter, "");
-        assert_eq!(app.visible_files().len(), 3);
+        assert_eq!(app.file_rows().len(), 3);
         assert_eq!(app.file_selected, 0);
     }
 
@@ -3492,10 +4008,10 @@ pub(crate) mod tests {
         files(&mut app);
         app.handle_key(key(KeyCode::Char('/')));
         type_text(&mut app, "b");
-        assert_eq!(app.visible_files(), vec![1]);
+        assert_eq!(app.file_rows(), vec![FileRow::File(1)]);
         app.handle_key(key(KeyCode::Esc));
         assert!(!app.filtering);
-        assert_eq!(app.visible_files().len(), 3);
+        assert_eq!(app.file_rows().len(), 3);
     }
 
     #[test]
@@ -3548,20 +4064,14 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("new.txt"), "first\n").unwrap();
         let mut app = App::new(Svn::new(dir.path()));
-        app.files = vec![FileStatus {
-            path: "new.txt".into(),
-            item: Item::Unversioned,
-        }];
+        app.files = vec![FileStatus::new("new.txt", Item::Unversioned)];
         app.show_selected();
         assert_eq!(app.main, vec!["first"]);
         std::fs::write(dir.path().join("new.txt"), "second\n").unwrap();
         app.show_selected();
         assert_eq!(app.main, vec!["first"]);
         app.reload();
-        app.files = vec![FileStatus {
-            path: "new.txt".into(),
-            item: Item::Unversioned,
-        }];
+        app.files = vec![FileStatus::new("new.txt", Item::Unversioned)];
         app.show_selected();
         assert_eq!(app.main, vec!["second"]);
     }
@@ -3569,10 +4079,7 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_diff_is_not_kept() {
         let mut app = app();
-        app.files = vec![FileStatus {
-            path: "a.txt".into(),
-            item: Item::Modified,
-        }];
+        app.files = vec![FileStatus::new("a.txt", Item::Modified)];
         app.show_selected();
         assert!(app.message.is_some());
         assert!(app.file_views.is_empty());
@@ -3789,8 +4296,8 @@ pub(crate) mod tests {
         app.handle_mouse(click(3, 4));
         app.handle_mouse(click(3, 9));
         assert_eq!(app.file_selected, 2);
-        // The Log panel starts at row 19; its third revision is drawn on row 22.
-        app.handle_mouse(click(3, 22));
+        // The Log panel starts at row 16; its third revision is drawn on row 19.
+        app.handle_mouse(click(3, 19));
         assert_eq!(app.focus, Panel::Log);
         assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1));
         app.handle_mouse(click(3, 1));
@@ -3807,13 +4314,13 @@ pub(crate) mod tests {
         screen(&mut app);
         many_files(&mut app, 30);
         app.handle_key(key(KeyCode::Char('G')));
-        // 8 rows shown, the last one selected: the list shows f22 to f29.
+        // 6 rows shown, the last one selected: the list shows f24 to f29.
         assert_eq!(
             list_offset(app.file_selected, inner_rows(app.areas.files)),
-            22
+            24
         );
         app.handle_mouse(click(3, 5));
-        assert_eq!(app.file_selected, 22);
+        assert_eq!(app.file_selected, 24);
     }
 
     #[test]
@@ -3853,7 +4360,7 @@ pub(crate) mod tests {
     #[test]
     fn four_focuses_the_command_log_and_at_hides_it() {
         let mut app = app();
-        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Char('6')));
         assert_eq!(app.focus, Panel::Commands);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Info);
@@ -3861,7 +4368,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('@')));
         assert!(!app.show_commands);
         assert_eq!(app.focus, Panel::Files);
-        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Char('6')));
         assert_eq!(app.focus, Panel::Files);
         app.handle_key(key(KeyCode::Char('@')));
         assert!(app.show_commands);
@@ -3877,7 +4384,7 @@ pub(crate) mod tests {
         assert!(app.follow_journal());
         assert!(!app.follow_journal());
         assert_eq!(app.command_selected, 4);
-        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Char('6')));
         assert_eq!(app.main, ["line 4"]);
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.main, ["line 3"]);
@@ -4041,10 +4548,7 @@ pub(crate) mod tests {
     #[test]
     fn i_opens_the_ignore_popup_with_the_name_and_its_folder() {
         let mut app = app();
-        app.files = vec![FileStatus {
-            path: "build/out.log".into(),
-            item: Item::Unversioned,
-        }];
+        app.files = vec![FileStatus::new("build/out.log", Item::Unversioned)];
         app.handle_key(key(KeyCode::Char('i')));
         assert_eq!(
             app.popup,
@@ -4075,10 +4579,7 @@ pub(crate) mod tests {
         let mut app = App::new(Svn::new(dir.path()));
         app.files = ["a.txt", "sub", "gone.txt"]
             .iter()
-            .map(|p| FileStatus {
-                path: p.to_string(),
-                item: Item::Normal,
-            })
+            .map(|p| FileStatus::new(p.to_string(), Item::Normal))
             .collect();
         app.handle_key(key(KeyCode::Char('e')));
         assert_eq!(
@@ -4101,6 +4602,137 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('4')));
         app.handle_key(key(KeyCode::Char('e')));
         assert_eq!(app.external, None);
+    }
+
+    #[test]
+    fn shift_p_and_shift_f_open_the_patch_popups_only_in_the_files() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('P')));
+        assert!(
+            matches!(&app.popup, Some(Popup::Patch { write: true, path }) if path.ends_with("nonexistent.patch"))
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('F')));
+        assert!(matches!(
+            &app.popup,
+            Some(Popup::Patch { write: false, .. })
+        ));
+        app.handle_key(key(KeyCode::Esc));
+        app.focus = Panel::Log;
+        app.handle_key(key(KeyCode::Char('P')));
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn s_asks_for_a_stash_name_only_with_local_changes_and_a_state_folder() {
+        let mut app = app();
+        app.files = vec![FileStatus::new("a", Item::Modified)];
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.popup, None);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("No state folder to keep a stash in.")
+        );
+        let state = tempfile::tempdir().unwrap();
+        app.state_dir = Some(state.path().to_path_buf());
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Stash {
+                name: String::new()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.files.clear();
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.message.as_deref(), Some("No local changes to stash."));
+    }
+
+    #[test]
+    fn the_stash_panel_shows_a_patch_and_d_asks_before_dropping_it() {
+        let mut app = app();
+        let state = tempfile::tempdir().unwrap();
+        app.state_dir = Some(state.path().to_path_buf());
+        let dir = app.stash_dir().unwrap();
+        crate::stash::save(&dir, "wip", "+new line\n").unwrap();
+        app.read_stashes();
+        app.handle_key(key(KeyCode::Char('5')));
+        assert_eq!(app.focus, Panel::Stash);
+        assert_eq!(app.main, ["+new line"]);
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(
+            matches!(&app.popup, Some(Popup::Confirm { question, .. }) if question.contains("wip"))
+        );
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.stashes.is_empty());
+        assert_eq!(app.main, Vec::<String>::new());
+    }
+
+    #[test]
+    fn changelists_group_the_files_under_headers_and_c_on_one_commits_it() {
+        let mut app = app();
+        let mut b = FileStatus::new("b", Item::Modified);
+        b.changelist = Some("feat".into());
+        app.files = vec![b, FileStatus::new("a", Item::Modified)];
+        assert_eq!(
+            app.file_rows(),
+            vec![
+                FileRow::File(1),
+                FileRow::Changelist("feat".into()),
+                FileRow::File(0)
+            ]
+        );
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Changelist {
+                names: vec!["feat".into()],
+                selected: 0,
+                name: String::new()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.selected_file(), None);
+        app.handle_key(key(KeyCode::Char('v')));
+        assert_eq!(app.popup, None);
+        app.handle_key(key(KeyCode::Char('c')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Commit {
+                message: String::new(),
+                changelist: Some("feat".into())
+            })
+        );
+    }
+
+    #[test]
+    fn shift_k_asks_for_a_lock_comment_unless_every_target_is_locked_here() {
+        let mut app = app();
+        let mut locked = FileStatus::new("a", Item::Normal);
+        locked.lock = Some(crate::svn::Lock {
+            owner: "me".into(),
+            comment: String::new(),
+        });
+        app.files = vec![locked, FileStatus::new("b", Item::Normal)];
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('K')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Lock {
+                paths: vec!["b".into()],
+                comment: String::new()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('k')));
+        app.handle_key(key(KeyCode::Char('K')));
+        assert_eq!(app.popup, None);
+        assert!(
+            app.command_lines()
+                .iter()
+                .any(|l| l.ends_with("unlock -- a"))
+        );
     }
 
     #[test]
@@ -4403,14 +5035,8 @@ pub(crate) mod tests {
     fn space_asks_before_switching_and_counts_the_local_changes() {
         let mut app = with_branches();
         app.files = vec![
-            FileStatus {
-                path: "a".into(),
-                item: Item::Modified,
-            },
-            FileStatus {
-                path: "b".into(),
-                item: Item::Unversioned,
-            },
+            FileStatus::new("a", Item::Modified),
+            FileStatus::new("b", Item::Unversioned),
         ];
         app.handle_key(key(KeyCode::Char(' ')));
         assert_eq!(
@@ -4424,6 +5050,42 @@ pub(crate) mod tests {
             })
         );
         assert!(app.marks.is_empty());
+    }
+
+    #[test]
+    fn the_trunk_row_switches_back_and_shows_trunks_log_only() {
+        let mut app = with_branches();
+        app.info = Some(Info {
+            url: "file:///nonexistent/branches/fix/src".into(),
+            relative_url: "^/branches/fix/src".into(),
+            ..trunk()
+        });
+        app.branch_lists.branches = Ok(vec!["trunk".into(), "fix".into()]);
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Confirm {
+                question: "Switch the working copy to trunk? No local changes.".into(),
+                action: Pending::Switch {
+                    url: "file:///nonexistent/trunk/src".into()
+                }
+            })
+        );
+        app.popup = None;
+        app.handle_key(key(KeyCode::Char('d')));
+        app.handle_key(key(KeyCode::Char('M')));
+        assert_eq!(app.popup, None);
+        assert_eq!(app.message, None);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.log_target,
+            Some(LogTarget {
+                merge_source: None,
+                arg: "file:///nonexistent/trunk".into(),
+                wc_path: None,
+                label: "trunk".into()
+            })
+        );
     }
 
     #[test]
@@ -4536,10 +5198,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('k')));
         app.handle_key(key(KeyCode::Char(' ')));
         assert_eq!(app.log_marks, BTreeSet::from([4]));
-        app.files = vec![FileStatus {
-            path: "a".into(),
-            item: Item::Modified,
-        }];
+        app.files = vec![FileStatus::new("a", Item::Modified)];
         app.handle_key(key(KeyCode::Char('M')));
         assert_eq!(
             app.message.as_deref(),
@@ -4560,10 +5219,7 @@ pub(crate) mod tests {
     #[test]
     fn shift_m_on_a_branch_checks_the_working_copy_before_counting() {
         let mut app = with_branches();
-        app.files = vec![FileStatus {
-            path: "a".into(),
-            item: Item::Added,
-        }];
+        app.files = vec![FileStatus::new("a", Item::Added)];
         app.handle_key(key(KeyCode::Char('M')));
         assert_eq!(
             app.message.as_deref(),
@@ -4597,10 +5253,7 @@ pub(crate) mod tests {
     #[test]
     fn shift_r_on_a_tree_conflict_steps_aside_for_svns_resolver() {
         let mut app = app();
-        app.files = vec![FileStatus {
-            path: "gone.txt".into(),
-            item: Item::TreeConflict,
-        }];
+        app.files = vec![FileStatus::new("gone.txt", Item::TreeConflict)];
         app.handle_key(key(KeyCode::Char('R')));
         assert_eq!(app.popup, None);
         assert_eq!(
@@ -4620,7 +5273,13 @@ pub(crate) mod tests {
         while app.branches_loading() {
             app.tick();
         }
-        assert_eq!(app.branch_lists, BranchLists::default());
+        assert_eq!(
+            app.branch_lists,
+            BranchLists {
+                branches: Ok(vec!["trunk".into()]),
+                tags: Ok(Vec::new()),
+            }
+        );
         assert!(
             app.command_lines()
                 .iter()

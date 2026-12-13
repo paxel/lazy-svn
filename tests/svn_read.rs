@@ -385,7 +385,7 @@ fn the_branches_panel_lists_branches_and_tags_and_shows_their_logs() {
     while app.branches_loading() {
         app.tick();
     }
-    assert_eq!(app.branch_names(), ["fix"]);
+    assert_eq!(app.branch_names(), ["trunk", "fix"]);
     app.handle_key(KeyEvent::from(KeyCode::Char('3')));
     app.handle_key(KeyEvent::from(KeyCode::Char(']')));
     assert_eq!(app.branch_names(), ["1.0"]);

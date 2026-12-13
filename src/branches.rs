@@ -1,6 +1,9 @@
 //! The standard layout of a project: `<root>/trunk`, `<root>/branches/<name>` and
 //! `<root>/tags/<name>`.
 
+/// The first row of the Branches tab, which stands for `<root>/trunk`.
+pub const TRUNK: &str = "trunk";
+
 /// Which list the Branches panel shows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum BranchTab {

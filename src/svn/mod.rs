@@ -8,8 +8,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub use xml::{
-    ChangedPath, FileStatus, Info, Item, LogEntry, Property, parse_info, parse_log,
-    parse_properties, parse_status, parse_status_all,
+    ChangedPath, FileStatus, Info, Item, Lock, LogEntry, Property, parse_info, parse_lock,
+    parse_log, parse_properties, parse_status, parse_status_all,
 };
 
 /// What went wrong when running `svn`.
@@ -175,9 +175,15 @@ impl Svn {
     /// Runs `svn --non-interactive <args>` and returns its standard output.
     /// Every run is written to the journal, and a failure's first line after it.
     pub fn run(&self, args: &[&str]) -> Result<String> {
+        self.run_in(args, false)
+    }
+
+    /// [`Svn::run`], with svn's messages in English when `english`, for output that is
+    /// read word by word.
+    fn run_in(&self, args: &[&str], english: bool) -> Result<String> {
         let words: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         self.journal.push(self.command_line(&words));
-        let result = self.run_quietly(args, words);
+        let result = self.run_quietly(args, words, english);
         if let Err(e) = &result {
             self.journal
                 .push(format!("  ! {}", first_line(&e.to_string())));
@@ -185,14 +191,15 @@ impl Svn {
         result
     }
 
-    fn run_quietly(&self, args: &[&str], words: Vec<String>) -> Result<String> {
-        let output = self
-            .command(args)
-            .output()
-            .map_err(|error| SvnError::Spawn {
-                program: self.program.display().to_string(),
-                error,
-            })?;
+    fn run_quietly(&self, args: &[&str], words: Vec<String>, english: bool) -> Result<String> {
+        let mut command = self.command(args);
+        if english {
+            command.env("LC_ALL", "C");
+        }
+        let output = command.output().map_err(|error| SvnError::Spawn {
+            program: self.program.display().to_string(),
+            error,
+        })?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
@@ -484,6 +491,32 @@ impl Svn {
         self.run(&with_paths(&["commit", "-m", message, "--"], paths))
     }
 
+    /// Commits the changes of the changelist `name`; the changelist is cleared.
+    pub fn commit_changelist(&self, message: &str, name: &str) -> Result<String> {
+        self.run(&["commit", "-m", message, "--changelist", name, "--", "."])
+    }
+
+    /// Locks `paths` in the repository with `comment`; a lock someone else holds is
+    /// left alone.
+    pub fn lock(&self, comment: &str, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["lock", "-m", comment, "--"], paths))
+    }
+
+    /// Gives back this working copy's locks on `paths`.
+    pub fn unlock(&self, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["unlock", "--"], paths))
+    }
+
+    /// The lock the repository holds on `path`, whoever owns it.
+    pub fn repository_lock(&self, path: &str) -> Result<Option<Lock>> {
+        xml::parse_lock(&self.run(&["info", "--xml", "-r", "HEAD", "--", path])?)
+    }
+
+    /// Puts `paths` into the changelist `name`, out of any other.
+    pub fn changelist(&self, name: &str, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["changelist", "--", name], paths))
+    }
+
     /// The changes of `target` from revision `from` to revision `to`.
     pub fn diff_revisions(&self, from: u64, to: u64, target: &str) -> Result<String> {
         let range = format!("{from}:{to}");
@@ -499,6 +532,29 @@ impl Svn {
     pub fn diff_change(&self, revision: u64, target: &str) -> Result<String> {
         let change = revision.to_string();
         self.run(&["diff", "-c", &change, "--", target])
+    }
+
+    /// The local changes of `paths`, or of the whole working copy when it is empty, as a
+    /// patch in git's format, which keeps binary files. Its paths start at the
+    /// repository root: [`Svn::patch`] strips the working copy's own folders again.
+    pub fn diff_git(&self, paths: &[String]) -> Result<String> {
+        if paths.is_empty() {
+            return self.run(&["diff", "--git", "--", "."]);
+        }
+        self.run(&with_paths(&["diff", "--git", "--"], paths))
+    }
+
+    /// Applies the patch `file` to the working copy, leaving out the first `strip`
+    /// folders of its paths; with `dry_run` only says what it would change. svn's
+    /// messages come in English, so the output can be read.
+    pub fn patch(&self, file: &str, strip: usize, dry_run: bool) -> Result<String> {
+        let strip = strip.to_string();
+        let mut args = vec!["patch", "--strip", strip.as_str()];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        args.extend(["--", file, "."]);
+        self.run_in(&args, true)
     }
 
     /// The plain-text diff of one path against its base revision.

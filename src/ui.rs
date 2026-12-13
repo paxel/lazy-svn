@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{
-    App, CheckoutField, CopyField, Panel, Popup, RevisionPaths, inner_rows, list_offset,
+    App, CheckoutField, CopyField, FileRow, Panel, Popup, RevisionPaths, inner_rows, list_offset,
 };
 use crate::branches::BranchTab;
 use crate::svn::Item;
@@ -19,6 +19,8 @@ pub struct Areas {
     pub files: Rect,
     pub branches: Rect,
     pub log: Rect,
+    /// The Stash panel under the Log.
+    pub stash: Rect,
     pub main: Rect,
     /// The command log under the main pane; empty while it is hidden.
     pub commands: Rect,
@@ -43,11 +45,12 @@ pub fn layout(area: Rect, show_commands: bool) -> Areas {
     } else {
         (right, Rect::default())
     };
-    let [info, files, branches, log] = Layout::vertical([
+    let [info, files, branches, log, stash] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Fill(2),
         Constraint::Fill(1),
         Constraint::Fill(2),
+        Constraint::Length(5),
     ])
     .areas(left);
     Areas {
@@ -55,6 +58,7 @@ pub fn layout(area: Rect, show_commands: bool) -> Areas {
         files,
         branches,
         log,
+        stash,
         main,
         commands,
         status,
@@ -67,6 +71,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_files(frame, app, areas.files);
     draw_branches(frame, app, areas.branches);
     draw_log(frame, app, areas.log);
+    draw_stash(frame, app, areas.stash);
     draw_main(frame, app, areas.main);
     if app.show_commands {
         draw_commands(frame, app, areas.commands);
@@ -251,6 +256,58 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Lock { paths, comment } => {
+            let what = match paths.as_slice() {
+                [one] => one.clone(),
+                many => format!("{} files", many.len()),
+            };
+            let lines = vec![
+                Line::from(format!("Lock {what} in the repository.")),
+                Line::raw(""),
+                Line::from(format!("Comment: {comment}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Lock ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Stash { name } => {
+            let lines = vec![
+                Line::from(
+                    "The marked files' changes, or all local changes, are saved and reverted.",
+                ),
+                Line::raw(""),
+                Line::from(format!("Name: {name}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Stash ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(block),
+                area,
+            );
+        }
+        Popup::Patch { write, path } => {
+            let (title, what) = if *write {
+                (
+                    " Write a patch ",
+                    "The marked files' changes, or all local changes, go to:",
+                )
+            } else {
+                (" Apply a patch ", "The patch file to apply:")
+            };
+            let lines = vec![
+                Line::from(what),
+                Line::raw(""),
+                Line::from(format!("{path}▏")),
+            ];
+            let block = Block::bordered()
+                .title(title)
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Rename { from, to } => {
             let lines = vec![
                 Line::from(format!("From: {from}")),
@@ -355,8 +412,50 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Red));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
-        Popup::Commit { message } => {
-            let scope = if app.marks.is_empty() {
+        Popup::Changelist {
+            names,
+            selected,
+            name,
+        } => {
+            let typing = !name.is_empty();
+            let mut lines = vec![
+                Line::from(format!("New changelist: {name}▏")),
+                Line::raw(""),
+            ];
+            let rows = inner_rows(area).saturating_sub(2);
+            if names.is_empty() {
+                lines.push(Line::styled(
+                    "No changelists yet: type a name.",
+                    Style::new().fg(Color::Gray),
+                ));
+            }
+            lines.extend(
+                names
+                    .iter()
+                    .enumerate()
+                    .skip(list_offset(*selected, rows))
+                    .take(usize::from(rows))
+                    .map(|(i, n)| {
+                        let text = format!("  {n}");
+                        if i == *selected && !typing {
+                            Line::styled(text, selection_style())
+                        } else {
+                            Line::raw(text)
+                        }
+                    }),
+            );
+            let block = Block::bordered()
+                .title(" Changelist ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Commit {
+            message,
+            changelist,
+        } => {
+            let scope = if let Some(name) = changelist {
+                format!(" Commit changelist {name} ")
+            } else if app.marks.is_empty() {
                 " Commit all changes ".to_string()
             } else {
                 format!(" Commit {} marked file(s) ", app.marks.len())
@@ -380,12 +479,13 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Panel::Files => 2,
         Panel::Branches => 3,
         Panel::Log => 4,
-        Panel::Commands => 5,
+        Panel::Stash => 5,
+        Panel::Commands => 6,
     };
     let filter = match panel {
         Panel::Files => app.files_filter.as_str(),
         Panel::Log => app.log_filter.as_str(),
-        Panel::Info | Panel::Branches | Panel::Commands => "",
+        Panel::Info | Panel::Branches | Panel::Stash | Panel::Commands => "",
     };
     let typing = app.filtering && app.focus == panel;
     let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
@@ -496,11 +596,23 @@ fn item_color(item: &Item) -> Color {
 }
 
 fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
-    let visible = app.visible_files();
+    let visible = app.file_rows();
     let items: Vec<ListItem> = visible
         .iter()
-        .filter_map(|&i| app.files.get(i))
-        .map(|file| {
+        .filter_map(|row| match row {
+            FileRow::File(i) => app.files.get(*i).map(Ok),
+            FileRow::Changelist(name) => Some(Err(name)),
+        })
+        .map(|row| {
+            let file = match row {
+                Ok(file) => file,
+                Err(name) => {
+                    return ListItem::new(Line::styled(
+                        format!("▸ {name}"),
+                        Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                    ));
+                }
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("{} ", file.item.letter()),
@@ -515,6 +627,13 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
                     Style::new().fg(Color::Green),
                 ),
                 Span::raw(file.path.clone()),
+                if file.lock.is_some() {
+                    Span::styled(" [locked]", Style::new().fg(Color::Yellow))
+                } else if file.needs_lock {
+                    Span::styled(" [needs lock]", Style::new().fg(Color::Gray))
+                } else {
+                    Span::raw("")
+                },
             ]))
         })
         .collect();
@@ -562,6 +681,28 @@ fn draw_browse(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The branches or tags of the project, or why there are none.
+fn draw_stash(frame: &mut Frame, app: &App, area: Rect) {
+    let items: Vec<ListItem> = if app.stashes.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "No stash. s in Files stashes the local changes.",
+            Style::new().fg(Color::Gray),
+        ))]
+    } else {
+        app.stashes
+            .iter()
+            .map(|shelf| ListItem::new(shelf.name.clone()))
+            .collect()
+    };
+    let selected = (!app.stashes.is_empty()).then_some(app.stash_selected);
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.stash_selected, inner_rows(area)))
+        .with_selected(selected);
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Stash))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 fn draw_branches(frame: &mut Frame, app: &App, area: Rect) {
     if app.browsing {
         return draw_browse(frame, app, area);
@@ -795,10 +936,7 @@ pub(crate) mod tests {
     #[test]
     fn files_show_their_status_letter_and_the_diff() {
         let mut app = app();
-        app.files = vec![crate::svn::FileStatus {
-            path: "src/a.txt".into(),
-            item: Item::Modified,
-        }];
+        app.files = vec![crate::svn::FileStatus::new("src/a.txt", Item::Modified)];
         app.main = vec!["@@ -1 +1 @@".into(), "-old".into(), "+new".into()];
         let screen = render(&app);
         assert!(screen.contains("M   src/a.txt"));
@@ -808,13 +946,11 @@ pub(crate) mod tests {
     #[test]
     fn marked_files_carry_a_dot_and_the_popup_counts_them() {
         let mut app = app();
-        app.files = vec![crate::svn::FileStatus {
-            path: "a.txt".into(),
-            item: Item::Added,
-        }];
+        app.files = vec![crate::svn::FileStatus::new("a.txt", Item::Added)];
         app.marks.insert("a.txt".into());
         app.popup = Some(Popup::Commit {
             message: "Add a".into(),
+            changelist: None,
         });
         let screen = render(&app);
         assert!(screen.contains("A ● a.txt"));
@@ -851,9 +987,10 @@ pub(crate) mod tests {
     fn the_layout_splits_left_column_and_main_pane() {
         let areas = layout(Rect::new(0, 0, 100, 30), true);
         assert_eq!(areas.info, Rect::new(0, 0, 35, 4));
-        assert_eq!(areas.files, Rect::new(0, 4, 35, 10));
-        assert_eq!(areas.branches, Rect::new(0, 14, 35, 5));
-        assert_eq!(areas.log.bottom(), 29);
+        assert_eq!(areas.files, Rect::new(0, 4, 35, 8));
+        assert_eq!(areas.branches, Rect::new(0, 12, 35, 4));
+        assert_eq!(areas.log, Rect::new(0, 16, 35, 8));
+        assert_eq!(areas.stash, Rect::new(0, 24, 35, 5));
         assert_eq!(areas.main, Rect::new(35, 0, 65, 20));
         assert_eq!(areas.commands, Rect::new(35, 20, 65, 9));
         assert_eq!(areas.status, Rect::new(0, 29, 100, 1));
@@ -867,7 +1004,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.welcome();
         let screen = render(&app);
-        assert!(screen.contains("[5] Command log"));
+        assert!(screen.contains("[6] Command log"));
         assert!(screen.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
         assert!(screen.contains("Inspired by Jesse Duffield's lazygit"));
         assert!(screen.contains("State folder: none"));
@@ -887,10 +1024,7 @@ pub(crate) mod tests {
         let mut app = app();
         app.files = ["a.txt", "b.txt"]
             .iter()
-            .map(|p| crate::svn::FileStatus {
-                path: p.to_string(),
-                item: Item::Modified,
-            })
+            .map(|p| crate::svn::FileStatus::new(p.to_string(), Item::Modified))
             .collect();
         app.files_filter = "b".into();
         let screen = render(&app);
@@ -918,10 +1052,7 @@ pub(crate) mod tests {
     fn every_file_shows_in_the_title_without_a_letter() {
         let mut app = app();
         app.all_files = true;
-        app.files = vec![crate::svn::FileStatus {
-            path: "same.txt".into(),
-            item: Item::Normal,
-        }];
+        app.files = vec![crate::svn::FileStatus::new("same.txt", Item::Normal)];
         let screen = render(&app);
         assert!(screen.contains("[2] Files (all)"));
         assert!(screen.contains("│    same.txt"));
@@ -948,6 +1079,86 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("No recent working copies."));
         assert!(screen.contains("Path: /x▏"));
+    }
+
+    #[test]
+    fn the_stash_panel_lists_the_stashes_or_says_how_to_make_one() {
+        let mut app = app();
+        assert!(render(&app).contains("[5] Stash"));
+        assert!(render(&app).contains("No stash."));
+        app.stashes = vec![crate::stash::Shelf {
+            file: "/s/1.patch".into(),
+            name: "half done".into(),
+        }];
+        assert!(render(&app).contains("half done"));
+        app.popup = Some(Popup::Stash { name: "wip".into() });
+        assert!(render(&app).contains("Name: wip▏"));
+    }
+
+    #[test]
+    fn a_changelist_is_a_header_over_its_files() {
+        let mut app = app();
+        let mut a = crate::svn::FileStatus::new("a.txt", Item::Modified);
+        a.changelist = Some("feat".into());
+        app.files = vec![a];
+        let screen = render(&app);
+        assert!(screen.contains("▸ feat"));
+        assert!(screen.contains("M   a.txt"));
+        app.popup = Some(Popup::Changelist {
+            names: vec!["feat".into()],
+            selected: 0,
+            name: "new".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("New changelist: new▏"));
+        assert!(screen.contains("  feat"));
+        app.popup = Some(Popup::Commit {
+            message: String::new(),
+            changelist: Some("feat".into()),
+        });
+        assert!(render(&app).contains("Commit changelist feat"));
+    }
+
+    #[test]
+    fn locked_files_and_files_that_need_a_lock_are_marked() {
+        let mut app = app();
+        let mut a = crate::svn::FileStatus::new("a.txt", Item::Normal);
+        a.lock = Some(crate::svn::Lock {
+            owner: "me".into(),
+            comment: String::new(),
+        });
+        let mut b = crate::svn::FileStatus::new("b.txt", Item::Normal);
+        b.needs_lock = true;
+        app.files = vec![a, b];
+        let screen = render(&app);
+        assert!(screen.contains("a.txt [locked]"));
+        assert!(screen.contains("b.txt [needs lock]"));
+        app.popup = Some(Popup::Lock {
+            paths: vec!["a.txt".into(), "b.txt".into()],
+            comment: "mine".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Lock 2 files in the repository."));
+        assert!(screen.contains("Comment: mine▏"));
+    }
+
+    #[test]
+    fn the_patch_popups_say_whether_they_write_or_apply() {
+        let mut app = app();
+        app.popup = Some(Popup::Patch {
+            write: true,
+            path: "/tmp/wc.patch".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Write a patch"));
+        assert!(screen.contains("/tmp/wc.patch▏"));
+        app.popup = Some(Popup::Patch {
+            write: false,
+            path: "fix.patch".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Apply a patch"));
+        assert!(screen.contains("fix.patch▏"));
     }
 
     #[test]

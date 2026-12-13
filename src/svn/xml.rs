@@ -48,6 +48,53 @@ impl Item {
 pub struct FileStatus {
     pub path: String,
     pub item: Item,
+    /// The changelist the path is in.
+    pub changelist: Option<String>,
+    /// The lock this working copy holds on the path.
+    pub lock: Option<Lock>,
+    /// The file waits for a lock before it can be edited (`svn:needs-lock`): svn keeps
+    /// it read-only until then.
+    pub needs_lock: bool,
+    /// Added with history: the target of a copy or a move.
+    pub copied: bool,
+}
+
+/// A lock on a file in the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lock {
+    pub owner: String,
+    pub comment: String,
+}
+
+/// The `<lock>` child of `node`, if it has one.
+fn read_lock(node: Node<'_, '_>) -> Option<Lock> {
+    child(node, "lock").map(|lock| Lock {
+        owner: child_text(lock, "owner"),
+        comment: child_text(lock, "comment"),
+    })
+}
+
+/// Reads the lock of `svn info --xml` on one path; `None` when it has none.
+pub fn parse_lock(text: &str) -> Result<Option<Lock>> {
+    let doc = document(text)?;
+    Ok(doc
+        .descendants()
+        .find(|n| n.has_tag_name("entry"))
+        .and_then(read_lock))
+}
+
+impl FileStatus {
+    /// A path in no changelist.
+    pub fn new(path: impl Into<String>, item: Item) -> Self {
+        FileStatus {
+            path: path.into(),
+            item,
+            changelist: None,
+            lock: None,
+            needs_lock: false,
+            copied: false,
+        }
+    }
 }
 
 /// What `svn info` says about the working copy.
@@ -127,6 +174,7 @@ fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
             continue;
         };
         let props_modified = matches!(status.attribute("props"), Some("modified" | "conflicted"));
+        let lock = read_lock(status);
         let item = match status.attribute("item").unwrap_or_default() {
             _ if status.attribute("tree-conflicted") == Some("true") => Item::TreeConflict,
             "modified" => Item::Modified,
@@ -140,7 +188,8 @@ fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
             "external" => Item::External,
             _ if status.attribute("props") == Some("conflicted") => Item::Conflicted,
             "normal" if props_modified => Item::Modified,
-            "normal" if all => Item::Normal,
+            // A locked file is listed, so its lock can be seen and given back.
+            "normal" if all || lock.is_some() => Item::Normal,
             "normal" | "none" | "ignored" => continue,
             other => Item::Other(other.to_string()),
         };
@@ -150,7 +199,20 @@ fn read_status(text: &str, all: bool) -> Result<Vec<FileStatus>> {
         } else if externals.contains(&path) {
             continue;
         }
-        files.push(FileStatus { path, item });
+        // Paths in a changelist are listed under it instead of under a target.
+        let changelist = entry
+            .parent()
+            .filter(|p| p.has_tag_name("changelist"))
+            .and_then(|p| p.attribute("name"))
+            .map(str::to_string);
+        files.push(FileStatus {
+            path,
+            item,
+            changelist,
+            lock,
+            needs_lock: false,
+            copied: status.attribute("copied") == Some("true"),
+        });
     }
     Ok(files)
 }
@@ -315,12 +377,39 @@ build
     fn status_shows_property_changes_as_modified() {
         let xml = r#"<status><target path="."><entry path="p"><wc-status item="normal" props="modified" revision="1"/></entry></target></status>"#;
         let files = parse_status(xml).unwrap();
+        assert_eq!(files, vec![FileStatus::new("p", Item::Modified)]);
+    }
+
+    #[test]
+    fn status_names_the_changelist_of_a_path() {
+        let xml = r#"<status><target path="."><entry path="b"><wc-status item="modified" props="none" revision="1"/></entry></target><changelist name="feat"><entry path="a"><wc-status item="modified" props="none" revision="1"/></entry></changelist></status>"#;
+        let files = parse_status(xml).unwrap();
+        assert_eq!(files[0], FileStatus::new("b", Item::Modified));
+        assert_eq!(files[1].path, "a");
+        assert_eq!(files[1].changelist.as_deref(), Some("feat"));
+    }
+
+    #[test]
+    fn a_locked_file_is_listed_with_its_lock() {
+        let xml = r#"<status><target path="."><entry path="a"><wc-status item="normal" props="normal" revision="1"><lock><token>t</token><owner>me</owner><comment>mine now</comment></lock></wc-status></entry></target></status>"#;
+        let files = parse_status(xml).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].item, Item::Normal);
         assert_eq!(
-            files,
-            vec![FileStatus {
-                path: "p".into(),
-                item: Item::Modified
-            }]
+            files[0].lock,
+            Some(Lock {
+                owner: "me".into(),
+                comment: "mine now".into()
+            })
+        );
+        let info = r#"<info><entry path="b" kind="file"><url>file:///r/b</url><lock><owner>bob</owner><comment>bob has b</comment></lock></entry></info>"#;
+        assert_eq!(
+            parse_lock(info).unwrap().map(|l| l.owner),
+            Some("bob".into())
+        );
+        assert_eq!(
+            parse_lock("<info><entry path=\"b\"/></info>").unwrap(),
+            None
         );
     }
 
@@ -337,18 +426,9 @@ build
         assert_eq!(
             files,
             vec![
-                FileStatus {
-                    path: ".".into(),
-                    item: Item::Normal
-                },
-                FileStatus {
-                    path: "a.txt".into(),
-                    item: Item::Modified
-                },
-                FileStatus {
-                    path: "ext".into(),
-                    item: Item::External
-                },
+                FileStatus::new(".", Item::Normal),
+                FileStatus::new("a.txt", Item::Modified),
+                FileStatus::new("ext", Item::External),
             ]
         );
         assert_eq!(Item::Normal.letter(), ' ');

@@ -385,6 +385,7 @@ fn space_switches_to_a_branch_and_takes_the_local_changes_along() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Char('y'));
     assert_eq!(app.message, None);
@@ -392,6 +393,18 @@ fn space_switches_to_a_branch_and_takes_the_local_changes_along() {
         app.info.as_ref().unwrap().url,
         format!("{root}/branches/fix")
     );
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "local\n"
+    );
+
+    read_branches(&mut app);
+    assert_eq!(app.branch_names(), ["trunk", "fix"]);
+    app.branch_selected = 0;
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(app.info.as_ref().unwrap().url, format!("{root}/trunk"));
     assert_eq!(
         std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
         "local\n"
@@ -421,7 +434,7 @@ fn n_creates_a_branch_and_switches_but_a_tag_stays_put() {
         format!("{root}/branches/next")
     );
     read_branches(&mut app);
-    assert_eq!(app.branch_names(), ["fix", "next"]);
+    assert_eq!(app.branch_names(), ["trunk", "fix", "next"]);
 
     press(&mut app, KeyCode::Char(']'));
     press(&mut app, KeyCode::Char('n'));
@@ -451,12 +464,13 @@ fn d_deletes_a_branch_on_the_server() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char('d'));
     type_text(&mut app, "Remove fix");
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.message, None);
     read_branches(&mut app);
-    assert!(app.branch_names().is_empty());
+    assert_eq!(app.branch_names(), ["trunk"]);
 }
 
 #[test]
@@ -615,6 +629,7 @@ fn shift_m_merges_the_chosen_revisions_of_a_branch() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Enter);
     while app.log_is_loading() {
         app.tick();
@@ -645,6 +660,7 @@ fn a_merge_into_mixed_revisions_offers_an_update_first() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Enter);
     while app.log_is_loading() {
         app.tick();
@@ -676,6 +692,7 @@ fn shift_m_on_a_branch_merges_all_of_it_after_naming_the_count() {
     app.reload();
     read_branches(&mut app);
     press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('j'));
     press(&mut app, KeyCode::Char('M'));
     let Some(lazy_svn::app::Popup::Confirm { question, .. }) = &app.popup else {
         panic!("no confirmation: {:?}", app.message);
@@ -978,4 +995,259 @@ fn a_checkout_finished_after_a_login_is_switched_to() {
     app.after_external();
     assert_eq!(app.svn.dir(), target.as_path());
     assert_eq!(app.checkout_target, None);
+}
+
+#[test]
+fn shift_p_writes_a_patch_and_shift_f_applies_it_after_a_dry_run() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.write("b.txt", "b\n");
+    f.svn(&["add", "-q", "a.txt", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a and b"]);
+    f.write("a.txt", "a2\n");
+    f.write("b.txt", "b2\n");
+    let patch = f.wc.parent().unwrap().join("a.patch");
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    select(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Char('P'));
+    let Some(lazy_svn::app::Popup::Patch { path, .. }) = &mut app.popup else {
+        panic!("no patch popup");
+    };
+    *path = patch.display().to_string();
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.message,
+        Some(format!("Patch written to {}.", patch.display()))
+    );
+    let written = std::fs::read_to_string(&patch).unwrap();
+    assert!(written.contains("+a2"));
+    assert!(!written.contains("b2"));
+
+    f.svn(&["revert", "-q", "a.txt"]);
+    app.reload();
+    press(&mut app, KeyCode::Char('F'));
+    let Some(lazy_svn::app::Popup::Patch { path, .. }) = &mut app.popup else {
+        panic!("no patch popup");
+    };
+    *path = patch.display().to_string();
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        app.main.iter().any(|l| l.contains("a.txt")),
+        "{:?}",
+        app.main
+    );
+    assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a\n");
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.message, None);
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "a2\n",
+        "{:?}",
+        app.command_lines()
+    );
+}
+
+#[test]
+fn s_stashes_the_local_changes_and_space_in_the_stash_puts_them_back() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    std::fs::write(f.wc.join("b.bin"), b"\0\x01bin").unwrap();
+    f.svn(&["add", "-q", "a.txt", "b.bin"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "a2\n");
+    std::fs::write(f.wc.join("b.bin"), b"\0\x02new").unwrap();
+    f.write("new.txt", "n\n");
+    f.svn(&["add", "-q", "new.txt"]);
+    let state = tempfile::tempdir().unwrap();
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.state_dir = Some(state.path().to_path_buf());
+    app.reload();
+    press(&mut app, KeyCode::Char('s'));
+    type_text(&mut app, "wip");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message.as_deref(), Some("Stashed as wip."));
+    assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a\n");
+    assert_eq!(std::fs::read(f.wc.join("b.bin")).unwrap(), b"\0\x01bin");
+    assert!(!f.wc.join("new.txt").exists());
+    assert!(app.files.is_empty(), "{:?}", app.files);
+    assert_eq!(app.stashes.len(), 1);
+    assert_eq!(app.stashes[0].name, "wip");
+
+    press(&mut app, KeyCode::Char('5'));
+    assert!(app.main.iter().any(|l| l.contains("+a2")), "{:?}", app.main);
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.message, None);
+    assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a2\n");
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("new.txt")).unwrap(),
+        "n\n"
+    );
+    assert_eq!(std::fs::read(f.wc.join("b.bin")).unwrap(), b"\0\x02new");
+    assert!(app.stashes.is_empty());
+    let added = app.files.iter().find(|s| s.path == "new.txt").unwrap();
+    assert_eq!(added.item, lazy_svn::svn::Item::Added);
+}
+
+#[test]
+fn v_puts_files_into_a_changelist_and_c_on_its_header_commits_only_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.write("b.txt", "b\n");
+    f.svn(&["add", "-q", "a.txt", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a and b"]);
+    f.write("a.txt", "a2\n");
+    f.write("b.txt", "b2\n");
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    select(&mut app, "a.txt");
+    press(&mut app, KeyCode::Char('v'));
+    type_text(&mut app, "feat");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    assert_eq!(
+        app.file_rows(),
+        vec![
+            lazy_svn::app::FileRow::File(0),
+            lazy_svn::app::FileRow::Changelist("feat".into()),
+            lazy_svn::app::FileRow::File(1),
+        ]
+    );
+    assert_eq!(app.files[1].path, "a.txt");
+    app.file_selected = 1;
+    press(&mut app, KeyCode::Char('c'));
+    type_text(&mut app, "Change a");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    let left: Vec<&str> = app.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(left, vec!["b.txt"]);
+    assert_eq!(app.files[0].changelist, None);
+}
+
+#[test]
+fn shift_k_locks_a_file_that_needs_a_lock_and_gives_the_lock_back() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["propset", "-q", "svn:needs-lock", "*", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.svn(&["update", "-q"]);
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "a.txt");
+    assert!(app.selected_file().unwrap().needs_lock);
+    press(&mut app, KeyCode::Char('K'));
+    type_text(&mut app, "editing");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    select(&mut app, "a.txt");
+    let file = app.selected_file().unwrap();
+    assert_eq!(file.lock.as_ref().unwrap().comment, "editing");
+    assert!(!file.needs_lock);
+    app.show_selected();
+    assert!(
+        app.main[0].starts_with("Locked by ") && app.main[0].ends_with(": editing"),
+        "{:?}",
+        app.main
+    );
+
+    press(&mut app, KeyCode::Char('K'));
+    assert_eq!(app.message, None);
+    select(&mut app, "a.txt");
+    let file = app.selected_file().unwrap();
+    assert_eq!(file.lock, None);
+    assert!(file.needs_lock);
+}
+
+#[test]
+fn a_moved_file_is_not_stashed() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.svn(&["move", "-q", "a.txt", "b.txt"]);
+    let state = tempfile::tempdir().unwrap();
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.state_dir = Some(state.path().to_path_buf());
+    app.reload();
+    press(&mut app, KeyCode::Char('s'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.message.as_deref(),
+        Some("Moved or copied files cannot be stashed: commit or revert them first.")
+    );
+    assert!(app.stashes.is_empty());
+    assert!(f.wc.join("b.txt").exists());
+}
+
+#[test]
+fn a_lock_held_by_someone_else_shows_its_owner_and_cannot_be_taken() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["propset", "-q", "svn:needs-lock", "*", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.svn(&["update", "-q"]);
+    let other = f.wc.parent().unwrap().join("bob-wc");
+    common::run(
+        f.wc.parent().unwrap(),
+        "svn",
+        &["checkout", "-q", &f.url, other.to_str().unwrap()],
+    );
+    common::run(
+        &other,
+        "svn",
+        &[
+            "lock",
+            "-q",
+            "--username",
+            "bob",
+            "-m",
+            "bob has it",
+            "a.txt",
+        ],
+    );
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "a.txt");
+    app.show_selected();
+    assert_eq!(app.main[0], "Locked by bob: bob has it");
+    press(&mut app, KeyCode::Char('K'));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.message.is_some());
+    select(&mut app, "a.txt");
+    assert_eq!(app.selected_file().unwrap().lock, None);
 }
