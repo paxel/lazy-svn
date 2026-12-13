@@ -319,6 +319,12 @@ impl Svn {
         self.run(&with_paths(&["commit", "-m", message, "--"], paths))
     }
 
+    /// What revision `revision` changed in `target`, a URL with a peg revision.
+    pub fn diff_change(&self, revision: u64, target: &str) -> Result<String> {
+        let change = revision.to_string();
+        self.run(&["diff", "-c", &change, "--", target])
+    }
+
     /// The plain-text diff of one path against its base revision.
     pub fn diff(&self, path: &str) -> Result<String> {
         self.run(&["diff", "--", path])

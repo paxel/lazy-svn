@@ -11,7 +11,7 @@ use ratatui::layout::{Position, Rect};
 
 use crate::cache::LogStore;
 use crate::recent::{self, Recent};
-use crate::svn::{FileStatus, Info, Item, LogEntry, Svn, SvnError};
+use crate::svn::{ChangedPath, FileStatus, Info, Item, LogEntry, Svn, SvnError};
 use crate::ui::Areas;
 
 /// How many log entries one `svn log` call reads.
@@ -35,6 +35,14 @@ struct SavedLog {
     log: Vec<LogEntry>,
     selected: usize,
     done: bool,
+}
+
+/// The changed paths of one revision, which the Log shows instead of the revisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionPaths {
+    pub revision: u64,
+    pub paths: Vec<ChangedPath>,
+    pub selected: usize,
 }
 
 /// The panels of the left column, top to bottom.
@@ -199,6 +207,8 @@ pub struct App {
     saved_log: Option<SavedLog>,
     /// The part of the log being read in the background.
     log_loading: Option<(LogRead, Receiver<LogPage>)>,
+    /// The revision whose changed paths the Log shows instead of the revisions.
+    pub log_paths: Option<RevisionPaths>,
     /// Where the log is kept between starts; `None` keeps nothing.
     pub cache_dir: Option<std::path::PathBuf>,
     /// Where the recent working copies are kept; `None` keeps nothing.
@@ -247,6 +257,7 @@ impl App {
             log_search: None,
             saved_log: None,
             log_loading: None,
+            log_paths: None,
             cache_dir: None,
             state_dir: None,
             log_store: None,
@@ -435,6 +446,7 @@ impl App {
         self.log_loading = None;
         self.log_search = None;
         self.saved_log = None;
+        self.log_paths = None;
         self.log_store = self.open_log_store();
         self.load_stored_log();
         self.show_selected();
@@ -663,6 +675,7 @@ impl App {
         self.main_scroll = 0;
         self.main = match self.focus {
             Panel::Files => self.file_view(),
+            Panel::Log if self.log_paths.is_some() => self.path_view(),
             Panel::Log => self.log_view(),
             Panel::Commands => self
                 .command_lines()
@@ -672,6 +685,64 @@ impl App {
                 .collect(),
             Panel::Info => Vec::new(),
         };
+    }
+
+    /// The selected changed path of the open revision, as a URL pinned to a revision
+    /// where it exists: a deleted path is looked up just before its deletion.
+    fn selected_change(&self) -> Option<(u64, ChangedPath, String)> {
+        let open = self.log_paths.as_ref()?;
+        let path = open.paths.get(open.selected)?.clone();
+        let root = &self.info.as_ref()?.root;
+        let peg = if path.action == "D" {
+            open.revision.saturating_sub(1)
+        } else {
+            open.revision
+        };
+        let url = format!("{root}{}@{peg}", path.path);
+        Some((open.revision, path, url))
+    }
+
+    /// The diff of the selected changed path in its revision, kept like a file's.
+    fn path_view(&mut self) -> Vec<String> {
+        let Some((revision, path, url)) = self.selected_change() else {
+            return Vec::new();
+        };
+        let key = format!("r{revision}:{}", path.path);
+        let result = self.svn.diff_change(revision, &url);
+        self.cached_view(key, result)
+    }
+
+    /// The view kept under `key`, or `result` split into lines and kept there; an
+    /// error is shown in the status line and nothing is kept.
+    fn cached_view(&mut self, key: String, result: crate::svn::Result<String>) -> Vec<String> {
+        if let Some(view) = self.file_views.get(&key) {
+            return view.clone();
+        }
+        match result {
+            Ok(text) if text.trim().is_empty() => vec!["(no text changes)".to_string()],
+            Ok(text) => {
+                let view: Vec<String> = text.lines().map(str::to_string).collect();
+                self.file_views.insert(key, view.clone());
+                view
+            }
+            Err(e) => {
+                self.message = Some(e.to_string());
+                Vec::new()
+            }
+        }
+    }
+
+    /// Opens the changed paths of the selected revision in the Log.
+    fn open_paths(&mut self) {
+        let Some(entry) = self.selected_log_entry() else {
+            return;
+        };
+        self.log_paths = Some(RevisionPaths {
+            revision: entry.revision,
+            paths: entry.paths.clone(),
+            selected: 0,
+        });
+        self.show_selected();
     }
 
     fn file_view(&mut self) -> Vec<String> {
@@ -713,7 +784,10 @@ impl App {
     fn selection(&self) -> Option<(usize, usize)> {
         match self.focus {
             Panel::Files => Some((self.file_selected, self.visible_files().len())),
-            Panel::Log => Some((self.log_selected, self.visible_log().len())),
+            Panel::Log => match &self.log_paths {
+                Some(open) => Some((open.selected, open.paths.len())),
+                None => Some((self.log_selected, self.visible_log().len())),
+            },
             Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
             Panel::Info => None,
         }
@@ -732,6 +806,11 @@ impl App {
         let index = index.min(last);
         match self.focus {
             Panel::Files => self.file_selected = index,
+            Panel::Log if self.log_paths.is_some() => {
+                if let Some(open) = &mut self.log_paths {
+                    open.selected = index;
+                }
+            }
             Panel::Log => {
                 self.log_selected = index;
                 if index == last {
@@ -1101,9 +1180,12 @@ impl App {
                 })
             }
             KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
+            KeyCode::Enter if self.focus == Panel::Log && self.log_paths.is_none() => {
+                self.open_paths()
+            }
             KeyCode::Enter | KeyCode::Char('l') => self.main_focused = true,
             KeyCode::Char('/') => self.filtering = self.filter_mut().is_some(),
-            KeyCode::Esc => self.set_filter(String::new()),
+            KeyCode::Esc => self.escape(),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(true),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(false),
             KeyCode::PageDown => self.main_scroll = self.main_scroll.saturating_add(10),
@@ -1112,10 +1194,24 @@ impl App {
         }
     }
 
-    /// The filter of the focused list; the working copy panel has none.
+    /// Esc in a panel: clears its filter first, then closes what the Log has opened.
+    fn escape(&mut self) {
+        let filtered = self.filter_mut().is_some_and(|f| !f.is_empty())
+            || (self.focus == Panel::Log && self.log_search.is_some() && self.log_paths.is_none());
+        if filtered {
+            return self.set_filter(String::new());
+        }
+        if self.focus == Panel::Log && self.log_paths.take().is_some() {
+            self.show_selected();
+        }
+    }
+
+    /// The filter of the focused list; the working copy panel and a revision's
+    /// changed paths have none.
     fn filter_mut(&mut self) -> Option<&mut String> {
         match self.focus {
             Panel::Files => Some(&mut self.files_filter),
+            Panel::Log if self.log_paths.is_some() => None,
             Panel::Log => Some(&mut self.log_filter),
             Panel::Info | Panel::Commands => None,
         }
@@ -1311,8 +1407,11 @@ impl App {
             Panel::Files => {
                 "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  R: resolve  A: all files  /: filter"
             }
+            Panel::Log if self.log_paths.is_some() => {
+                "j/k: select  Enter/l: scroll the diff  Esc: back to the revisions  q: quit"
+            }
             Panel::Log => {
-                "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
+                "j/k: select  Enter: changed files  l: details  /: filter  R: read the log again  u: update"
             }
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
@@ -2394,6 +2493,43 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('C')));
         assert!(app.command_lines().iter().any(|l| l == "svn cleanup"));
         assert!(app.message.is_some());
+    }
+
+    #[test]
+    fn enter_on_a_revision_lists_its_changed_paths_and_esc_goes_back() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Log;
+        let mut two = entry(5);
+        two.paths.push(crate::svn::ChangedPath {
+            action: "D".into(),
+            path: "/trunk/old.txt".into(),
+        });
+        app.add_log_page(Ok(vec![two, entry(4)]));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.main_focused);
+        let open = app.log_paths.clone().unwrap();
+        assert_eq!(open.revision, 5);
+        assert_eq!(open.paths.len(), 2);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.log_paths.as_ref().map(|o| o.selected), Some(1));
+        assert_eq!(app.log_selected, 0);
+        // A deleted path is looked up in the revision before.
+        let (_, _, url) = app.selected_change().unwrap();
+        assert_eq!(url, "file:///nonexistent/trunk/old.txt@4");
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(!app.filtering);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.main_focused);
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.log_paths, None);
+        assert_eq!(
+            app.main.first().map(String::as_str),
+            Some("r5 | alice | 2026-12-12T13:41:45.991512Z")
+        );
+        app.handle_key(key(KeyCode::Char('l')));
+        assert!(app.main_focused);
     }
 
     #[test]

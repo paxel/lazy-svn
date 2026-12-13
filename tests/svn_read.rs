@@ -207,3 +207,45 @@ fn every_file_lists_unchanged_files_and_shows_their_content() {
     ));
     assert_eq!(app.main, ["unchanged"]);
 }
+
+#[test]
+fn a_revisions_changed_path_shows_its_own_diff() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "one\n");
+    f.write("b.txt", "bee\n");
+    f.svn(&["add", "-q", "a.txt", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a and b"]);
+    f.write("a.txt", "two\n");
+    f.svn(&["rm", "-q", "b.txt"]);
+    f.svn(&["commit", "-q", "-m", "Change a, drop b"]);
+    f.svn(&["update", "-q"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    while app.log_is_loading() {
+        app.tick();
+    }
+    let press = |app: &mut lazy_svn::app::App, code| {
+        app.handle_key(ratatui::crossterm::event::KeyEvent::from(code))
+    };
+    use ratatui::crossterm::event::KeyCode;
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Enter);
+    let paths: Vec<String> = app
+        .log_paths
+        .as_ref()
+        .unwrap()
+        .paths
+        .iter()
+        .map(|p| format!("{} {}", p.action, p.path))
+        .collect();
+    assert_eq!(paths, ["M /trunk/a.txt", "D /trunk/b.txt"]);
+    assert!(app.main.contains(&"-one".to_string()));
+    assert!(app.main.contains(&"+two".to_string()));
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.message, None);
+    assert!(app.main.contains(&"-bee".to_string()));
+}
