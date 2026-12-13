@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 - A third tab, Browse, in the Branches panel [3] lists the repository folder by folder: Enter goes into a folder, Backspace or `h` goes up, and the main pane shows the selected file; `v` shows the tree at the revision selected in the Log (`@N` in the tab title), or at HEAD again ([lsvn-1045](https://github.com/paxel/lazy-svn/issues/48)).
+- `o` on a folder in the browser checks it out into a new working copy, which lazysvn switches to and remembers, or exports only its files; the same popup opens with Tab from the switch popup of panel [1] to check out any URL ([lsvn-1046](https://github.com/paxel/lazy-svn/issues/49)).
 
 ---
 

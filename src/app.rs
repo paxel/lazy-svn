@@ -130,6 +130,15 @@ pub enum CopyField {
     Source,
 }
 
+/// The line of the checkout popup that takes the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutField {
+    Url,
+    Target,
+    /// Checkout or export.
+    Kind,
+}
+
 /// A window over the panels that takes the keys while it is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Popup {
@@ -166,6 +175,14 @@ pub enum Popup {
     Ignore { folder: String, pattern: String },
     /// The new path of a file being renamed or moved.
     Rename { from: String, to: String },
+    /// A URL to check out into a new working copy, or to export to a folder.
+    Checkout {
+        url: String,
+        target: String,
+        field: CheckoutField,
+        /// Only write the files: `svn export`.
+        export: bool,
+    },
     /// Picks a recent working copy, or takes a typed path, to switch to.
     Switch {
         entries: Vec<std::path::PathBuf>,
@@ -541,6 +558,7 @@ impl App {
                     .min(entries.len().saturating_sub(1))
             }
             KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Tab => return self.open_checkout(String::new(), String::new()),
             KeyCode::Backspace => {
                 path.pop();
             }
@@ -551,6 +569,109 @@ impl App {
             entries,
             selected,
             path,
+        });
+    }
+
+    /// The folder a new working copy goes into by default: the one the working copy is in.
+    fn checkout_base(&self) -> std::path::PathBuf {
+        let dir = self.svn.dir();
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        dir.parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or(dir)
+    }
+
+    /// Opens the checkout popup for `url`, into a folder `name` next to the working copy.
+    fn open_checkout(&mut self, url: String, name: String) {
+        let base = self.checkout_base();
+        let target = if name.is_empty() {
+            format!("{}{}", base.display(), std::path::MAIN_SEPARATOR)
+        } else {
+            base.join(name).display().to_string()
+        };
+        let field = if url.is_empty() {
+            CheckoutField::Url
+        } else {
+            CheckoutField::Target
+        };
+        self.popup = Some(Popup::Checkout {
+            url,
+            target,
+            field,
+            export: false,
+        });
+    }
+
+    /// `o` in the browser: checks out or exports the selected folder, at the browser's
+    /// revision.
+    fn ask_checkout(&mut self) {
+        match self.selected_browse_entry() {
+            Some((url, entry)) if entry.folder => {
+                let url = crate::browse::pinned(&url, self.browse.revision);
+                self.open_checkout(url, entry.name)
+            }
+            Some(_) => self.message = Some("Select a folder to check out or export.".into()),
+            None => {}
+        }
+    }
+
+    /// Checks `url` out into `target` and switches lazysvn to it, or only exports it.
+    /// A relative `target` is taken from the folder the working copy is in.
+    fn checkout(&mut self, url: &str, target: &str, export: bool) {
+        let path = self.checkout_base().join(target);
+        let target = path.display().to_string();
+        let result = if export {
+            self.svn.export(url, &target)
+        } else {
+            self.svn.checkout(url, &target)
+        };
+        match result {
+            Ok(_) if export => self.message = Some(format!("Exported to {target}.")),
+            Ok(_) => self.switch_to(path),
+            Err(e) => self.after_change::<String>(Err(e)),
+        }
+    }
+
+    fn handle_checkout_key(
+        &mut self,
+        mut url: String,
+        mut target: String,
+        mut field: CheckoutField,
+        mut export: bool,
+        key: KeyEvent,
+    ) {
+        match (key.code, field) {
+            (KeyCode::Esc, _) => return,
+            (KeyCode::Tab, CheckoutField::Url) => field = CheckoutField::Target,
+            (KeyCode::Tab, CheckoutField::Target) => field = CheckoutField::Kind,
+            (KeyCode::Tab, CheckoutField::Kind) => field = CheckoutField::Url,
+            (KeyCode::Enter, _) if url.trim().is_empty() => {
+                self.message = Some("Type the URL to check out first.".into());
+            }
+            (KeyCode::Enter, _) if target.trim().is_empty() => {
+                self.message = Some("Type the target folder first.".into());
+            }
+            (KeyCode::Enter, _) => return self.checkout(url.trim(), target.trim(), export),
+            (_, CheckoutField::Kind) => {
+                if matches!(
+                    key.code,
+                    KeyCode::Char(' ' | 'h' | 'l') | KeyCode::Left | KeyCode::Right
+                ) {
+                    export = !export;
+                }
+            }
+            (_, CheckoutField::Url) => {
+                type_into(&mut url, key);
+            }
+            (_, CheckoutField::Target) => {
+                type_into(&mut target, key);
+            }
+        }
+        self.popup = Some(Popup::Checkout {
+            url,
+            target,
+            field,
+            export,
         });
     }
 
@@ -918,6 +1039,7 @@ impl App {
             KeyCode::Enter => self.browse_enter(),
             KeyCode::Backspace | KeyCode::Char('h') => self.browse_up(),
             KeyCode::Char('v') => self.browse_at_log_revision(),
+            KeyCode::Char('o') => self.ask_checkout(),
             KeyCode::Char(' ' | 'M' | 'n' | 'd') => {}
             _ => return false,
         }
@@ -1697,6 +1819,12 @@ impl App {
                 selected,
                 path,
             } => self.handle_switch_key(entries, selected, path, key),
+            Popup::Checkout {
+                url,
+                target,
+                field,
+                export,
+            } => self.handle_checkout_key(url, target, field, export, key),
             Popup::Ignore {
                 folder,
                 mut pattern,
@@ -2457,7 +2585,10 @@ impl App {
             Some(Popup::Relocate { .. }) => return "Enter: relocate  Esc: cancel",
             Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
             Some(Popup::Switch { .. }) => {
-                return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
+                return "Up/Down: select  type a path  Enter: switch  Tab: check out a URL  Esc: cancel";
+            }
+            Some(Popup::Checkout { .. }) => {
+                return "Tab: next line  Space: checkout or export  Enter: run  Esc: cancel";
             }
             Some(Popup::Resolve { .. }) => {
                 return "m: mine  t: theirs  r: resolved  e: edit  l: merge tool  Esc: cancel";
@@ -2490,7 +2621,7 @@ impl App {
                 "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
             }
             Panel::Branches if self.browsing => {
-                "[/]: tabs  j/k: select  Enter: open  Backspace/h: up  v: at the Log's revision"
+                "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out"
             }
             Panel::Branches => {
                 "[/]: tabs  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"

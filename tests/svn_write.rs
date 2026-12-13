@@ -736,3 +736,95 @@ fn a_tree_conflict_shows_its_description() {
         Some(lazy_svn::app::External::Interactive { .. })
     ));
 }
+
+#[test]
+fn o_in_the_browser_checks_out_a_folder_and_switches_to_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let state = tempfile::tempdir().unwrap();
+    let mut app = App::new(Svn::new(&f.wc));
+    app.state_dir = Some(state.path().to_path_buf());
+    app.reload();
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('['));
+    press(&mut app, KeyCode::Char('o'));
+    match &app.popup {
+        Some(lazy_svn::app::Popup::Checkout { url, target, .. }) => {
+            assert_eq!(url, &f.url);
+            assert!(target.ends_with("trunk"));
+        }
+        other => panic!("no checkout popup: {other:?}"),
+    }
+    // A relative target is taken from the folder the working copy is in.
+    for _ in 0.."trunk".len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    let base = f.wc.canonicalize().unwrap().parent().unwrap().to_path_buf();
+    let typed = app.popup.clone();
+    if let Some(lazy_svn::app::Popup::Checkout { target, .. }) = typed {
+        assert_eq!(std::path::Path::new(&target), base.as_path());
+    }
+    app.popup = Some(lazy_svn::app::Popup::Checkout {
+        url: f.url.clone(),
+        target: "second".into(),
+        field: lazy_svn::app::CheckoutField::Target,
+        export: false,
+    });
+    press(&mut app, KeyCode::Enter);
+
+    assert_eq!(app.message, None);
+    assert_eq!(app.svn.dir(), base.join("second").as_path());
+    assert!(base.join("second/.svn").is_dir());
+    assert_eq!(app.focus, lazy_svn::app::Panel::Files);
+    let recent = lazy_svn::recent::Recent::new(state.path()).read();
+    assert_eq!(recent.first(), Some(&base.join("second")));
+}
+
+#[test]
+fn the_checkout_popup_exports_and_the_switch_popup_opens_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Tab);
+    assert!(matches!(
+        app.popup,
+        Some(lazy_svn::app::Popup::Checkout {
+            field: lazy_svn::app::CheckoutField::Url,
+            ..
+        })
+    ));
+    type_text(&mut app, &f.url);
+    press(&mut app, KeyCode::Tab);
+    type_text(&mut app, "exported");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char(' '));
+    press(&mut app, KeyCode::Enter);
+
+    let base = f.wc.canonicalize().unwrap().parent().unwrap().to_path_buf();
+    let exported = base.join("exported");
+    assert_eq!(
+        app.message,
+        Some(format!("Exported to {}.", exported.display()))
+    );
+    assert_eq!(
+        std::fs::read_to_string(exported.join("a.txt")).unwrap(),
+        "a\n"
+    );
+    assert!(!exported.join(".svn").exists());
+    assert_eq!(app.svn.dir(), f.wc.as_path());
+}

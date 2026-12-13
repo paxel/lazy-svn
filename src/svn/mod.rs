@@ -279,6 +279,16 @@ impl Svn {
         Ok(crate::branches::folders(&self.run(&["list", "--", url])?))
     }
 
+    /// Checks `url` out into the new working copy `target`.
+    pub fn checkout(&self, url: &str, target: &str) -> Result<String> {
+        self.run(&["checkout", "--", url, target])
+    }
+
+    /// Writes the files of `url` to `target`, without making it a working copy.
+    pub fn export(&self, url: &str, target: &str) -> Result<String> {
+        self.run(&["export", "--", url, target])
+    }
+
     /// The files and folders directly under `url`, folders ending with `/`.
     pub fn list(&self, url: &str) -> Result<String> {
         self.run(&["list", "--", url])

@@ -6,7 +6,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, CopyField, Panel, Popup, RevisionPaths, inner_rows, list_offset};
+use crate::app::{
+    App, CheckoutField, CopyField, Panel, Popup, RevisionPaths, inner_rows, list_offset,
+};
 use crate::branches::BranchTab;
 use crate::svn::Item;
 
@@ -110,9 +112,16 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             path,
         } => {
             let typing = !path.is_empty();
-            let mut lines = vec![Line::from(format!("Path: {path}▏")), Line::raw("")];
-            // The rows left under the path line; the entries scroll with the selection.
-            let rows = inner_rows(area).saturating_sub(2);
+            let mut lines = vec![
+                Line::from(format!("Path: {path}▏")),
+                Line::styled(
+                    "Tab: check out a URL into a new working copy",
+                    Style::new().fg(Color::Gray),
+                ),
+                Line::raw(""),
+            ];
+            // The rows left under the path lines; the entries scroll with the selection.
+            let rows = inner_rows(area).saturating_sub(3);
             if entries.is_empty() {
                 lines.push(Line::styled(
                     "No recent working copies.",
@@ -136,6 +145,28 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             );
             let block = Block::bordered()
                 .title(" Switch working copy ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Checkout {
+            url,
+            target,
+            field,
+            export,
+        } => {
+            let cursor = |on: CheckoutField| if *field == on { "▏" } else { "" };
+            let kind = if *export {
+                "checkout  [export]: only the files"
+            } else {
+                "[checkout]  export: only the files"
+            };
+            let lines = vec![
+                Line::from(format!("URL:   {url}{}", cursor(CheckoutField::Url))),
+                Line::from(format!("Into:  {target}{}", cursor(CheckoutField::Target))),
+                Line::from(format!("As:    {kind}{}", cursor(CheckoutField::Kind))),
+            ];
+            let block = Block::bordered()
+                .title(" Check out or export ")
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
