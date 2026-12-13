@@ -68,6 +68,8 @@ pub enum Panel {
     /// The project's branches and tags, in two tabs.
     Branches,
     Log,
+    /// lazysvn's own stash of local changes.
+    Stash,
     /// The command log under the main pane; Tab passes it by.
     Commands,
 }
@@ -79,6 +81,7 @@ impl Panel {
             Panel::Files => "Files",
             Panel::Branches => "Branches",
             Panel::Log => "Log",
+            Panel::Stash => "Stash",
             Panel::Commands => "Command log",
         }
     }
@@ -88,17 +91,19 @@ impl Panel {
             Panel::Info => Panel::Files,
             Panel::Files => Panel::Branches,
             Panel::Branches => Panel::Log,
-            Panel::Log | Panel::Commands => Panel::Info,
+            Panel::Log => Panel::Stash,
+            Panel::Stash | Panel::Commands => Panel::Info,
         }
     }
 
     fn previous(self) -> Panel {
         match self {
-            Panel::Info => Panel::Log,
+            Panel::Info => Panel::Stash,
             Panel::Files => Panel::Info,
             Panel::Branches => Panel::Files,
             Panel::Log => Panel::Branches,
-            Panel::Commands => Panel::Log,
+            Panel::Stash => Panel::Log,
+            Panel::Commands => Panel::Stash,
         }
     }
 }
@@ -116,6 +121,8 @@ pub enum Pending {
     Switch { url: String },
     /// `svn patch file`: applies a patch file to the working copy.
     Patch { file: String },
+    /// Deletes a stash's patch file.
+    DropStash { file: std::path::PathBuf },
     /// `svn merge -c -revision source target`: takes a revision's changes back.
     Undo {
         revision: u64,
@@ -206,6 +213,8 @@ pub enum Popup {
         /// The name of a new property being typed.
         new_name: Option<String>,
     },
+    /// The name of a new stash of the local changes being typed.
+    Stash { name: String },
     /// The patch file to write the local changes to, or to apply.
     Patch {
         /// Write the marked files' changes, or all of them; otherwise apply the file.
@@ -403,6 +412,9 @@ pub struct App {
     /// The Branches panel shows its third tab, the repository browser.
     pub browsing: bool,
     pub browse: crate::browse::Browse,
+    /// The working copy's stashes, newest first.
+    pub stashes: Vec<crate::stash::Shelf>,
+    pub stash_selected: usize,
     /// The revisions of the open branch's log not merged into the working copy yet.
     pub eligible: BTreeSet<u64>,
     /// Revisions of the open branch's log marked with Space, to merge together.
@@ -471,6 +483,8 @@ impl App {
             branches_loading: None,
             browsing: false,
             browse: crate::browse::Browse::default(),
+            stashes: Vec::new(),
+            stash_selected: 0,
             eligible: BTreeSet::new(),
             log_marks: BTreeSet::new(),
             saved_history: None,
@@ -1034,6 +1048,7 @@ impl App {
         self.log_store = self.open_log_store();
         self.load_stored_log();
         self.read_branches();
+        self.read_stashes();
         self.browse.read = false;
         if self.browsing {
             self.read_browse();
@@ -1768,6 +1783,7 @@ impl App {
             Panel::Files => self.file_view(),
             Panel::Log if self.log_paths.is_some() => self.path_view(),
             Panel::Log => self.compare_view().unwrap_or_else(|| self.log_view()),
+            Panel::Stash => self.stash_view(),
             Panel::Commands => self
                 .command_lines()
                 .get(self.command_selected)
@@ -2023,6 +2039,7 @@ impl App {
                 Some(open) => Some((open.selected, open.paths.len())),
                 None => Some((self.log_selected, self.visible_log().len())),
             },
+            Panel::Stash => Some((self.stash_selected, self.stashes.len())),
             Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
             Panel::Branches if self.browsing => {
                 Some((self.browse.selected, self.browse.shown().len()))
@@ -2056,6 +2073,7 @@ impl App {
                     self.load_log_page();
                 }
             }
+            Panel::Stash => self.stash_selected = index,
             Panel::Commands => self.command_selected = index,
             Panel::Branches if self.browsing => self.browse.selected = index,
             Panel::Branches => self.branch_selected = index,
@@ -2083,6 +2101,7 @@ impl App {
         let area = match self.focus {
             Panel::Files => self.areas.files,
             Panel::Log => self.areas.log,
+            Panel::Stash => self.areas.stash,
             Panel::Commands => self.areas.commands,
             Panel::Branches => self.areas.branches,
             Panel::Info => self.areas.info,
@@ -2219,6 +2238,11 @@ impl App {
                     self.after_change(result);
                 }
                 Typed::Edited => self.popup = Some(Popup::Ignore { folder, pattern }),
+            },
+            Popup::Stash { mut name } => match type_into(&mut name, key) {
+                Typed::Esc => {}
+                Typed::Enter => self.stash(&name),
+                Typed::Edited => self.popup = Some(Popup::Stash { name }),
             },
             Popup::Patch { write, mut path } => match type_into(&mut path, key) {
                 Typed::Esc => {}
@@ -2418,6 +2442,147 @@ impl App {
         self.after_change(result);
     }
 
+    /// The stash folder of this working copy; `None` without a state folder.
+    fn stash_dir(&self) -> Option<std::path::PathBuf> {
+        let dir = self.svn.dir();
+        let wc = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        Some(crate::stash::dir(self.state_dir.as_ref()?, &wc))
+    }
+
+    /// Reads the stashes of the working copy again.
+    fn read_stashes(&mut self) {
+        self.stashes = self
+            .stash_dir()
+            .map(|dir| crate::stash::list(&dir))
+            .unwrap_or_default();
+        self.stash_selected = self
+            .stash_selected
+            .min(self.stashes.len().saturating_sub(1));
+    }
+
+    /// Opens the popup for the name of a new stash, when there is anything to stash.
+    fn ask_stash(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        if self.state_dir.is_none() {
+            self.message = Some("No state folder to keep a stash in.".to_string());
+        } else if self.local_changes() == 0 {
+            self.message = Some("No local changes to stash.".to_string());
+        } else {
+            self.popup = Some(Popup::Stash {
+                name: String::new(),
+            });
+        }
+    }
+
+    /// Saves the changes of the marked files, or all local changes, as a stash named
+    /// `name`, then reverts them. Added files are removed, as svn leaves them behind.
+    fn stash(&mut self, name: &str) {
+        let Some(dir) = self.stash_dir() else {
+            return;
+        };
+        let paths: Vec<String> = self.marks.iter().cloned().collect();
+        let patch = match self.svn.diff_git(&paths) {
+            Ok(patch) if patch.trim().is_empty() => {
+                self.message = Some("No local changes to stash.".to_string());
+                return;
+            }
+            Ok(patch) => patch,
+            Err(e) => {
+                self.message = Some(e.to_string());
+                return;
+            }
+        };
+        let name = if name.trim().is_empty() {
+            "stash"
+        } else {
+            name.trim()
+        };
+        if let Err(e) = crate::stash::save(&dir, name, &patch) {
+            self.message = Some(format!("Cannot save the stash: {e}"));
+            return;
+        }
+        let mut added: Vec<String> = self
+            .files
+            .iter()
+            .filter(|f| f.item == Item::Added && (paths.is_empty() || paths.contains(&f.path)))
+            .map(|f| f.path.clone())
+            .collect();
+        let targets = if paths.is_empty() {
+            vec![".".to_string()]
+        } else {
+            paths
+        };
+        let result = self.svn.revert(&targets);
+        if result.is_ok() {
+            // Deepest first, so a folder is empty once its files are gone; a folder that
+            // still holds anything stays.
+            added.sort();
+            for path in added.iter().rev() {
+                let path = self.svn.dir().join(path);
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        self.marks.clear();
+        self.after_change(result);
+        if self.message.is_none() {
+            self.message = Some(format!("Stashed as {name}."));
+        }
+    }
+
+    /// Puts the selected stash back with `svn patch` and drops it; a stash whose
+    /// changes did not all apply is kept.
+    fn unshelve(&mut self) {
+        let Some(shelf) = self.stashes.get(self.stash_selected).cloned() else {
+            return;
+        };
+        let file = shelf.file.display().to_string();
+        let result = self.svn.patch(&file, false);
+        let partial = result
+            .as_ref()
+            .is_ok_and(|out| out.contains("rejected") || out.contains("Skipped"));
+        let applied = result.is_ok();
+        self.after_change(result);
+        if partial {
+            self.message = Some(format!(
+                "Not every change of {} applied: the stash is kept.",
+                shelf.name
+            ));
+        } else if applied && let Err(e) = std::fs::remove_file(&shelf.file) {
+            self.message = Some(format!("Cannot drop the stash: {e}"));
+        }
+        self.read_stashes();
+        self.show_selected();
+    }
+
+    /// Asks before deleting the selected stash.
+    fn ask_drop_stash(&mut self) {
+        if let Some(shelf) = self.stashes.get(self.stash_selected) {
+            self.popup = Some(Popup::Confirm {
+                question: format!("Drop the stash {}? Its changes are lost.", shelf.name),
+                action: Pending::DropStash {
+                    file: shelf.file.clone(),
+                },
+            });
+        }
+    }
+
+    /// The selected stash's patch.
+    fn stash_view(&self) -> Vec<String> {
+        self.stashes
+            .get(self.stash_selected)
+            .map(|shelf| match std::fs::read_to_string(&shelf.file) {
+                Ok(text) => text.lines().map(str::to_string).collect(),
+                Err(e) => vec![format!("Cannot read {}: {e}", shelf.file.display())],
+            })
+            .unwrap_or_default()
+    }
+
     /// Opens the popup for a patch file to write or to apply, filled in with a file
     /// named like the working copy next to it.
     fn ask_patch(&mut self, write: bool) {
@@ -2590,6 +2755,14 @@ impl App {
             Pending::Update => self.svn.update(),
             Pending::MergeBranch { source } => self.svn.merge(source),
             Pending::Patch { file } => self.svn.patch(file, false),
+            Pending::DropStash { file } => {
+                if let Err(e) = std::fs::remove_file(file) {
+                    self.message = Some(format!("Cannot drop the stash: {e}"));
+                }
+                self.read_stashes();
+                self.show_selected();
+                return;
+            }
             Pending::Undo {
                 revision,
                 source,
@@ -2773,7 +2946,8 @@ impl App {
             KeyCode::Char('2') => self.focus(Panel::Files),
             KeyCode::Char('3') => self.focus(Panel::Branches),
             KeyCode::Char('4') => self.focus(Panel::Log),
-            KeyCode::Char('5') if self.show_commands => self.focus(Panel::Commands),
+            KeyCode::Char('5') => self.focus(Panel::Stash),
+            KeyCode::Char('6') if self.show_commands => self.focus(Panel::Commands),
             KeyCode::Char(']') => self.cycle_branch_tab(true),
             KeyCode::Char('[') => self.cycle_branch_tab(false),
             KeyCode::Char('@') => self.toggle_commands(),
@@ -2783,6 +2957,9 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') if self.focus == Panel::Branches => self.ask_switch_branch(),
+            KeyCode::Char(' ') if self.focus == Panel::Stash => self.unshelve(),
+            KeyCode::Char('d') if self.focus == Panel::Stash => self.ask_drop_stash(),
+            KeyCode::Char('s') => self.ask_stash(),
             KeyCode::Char(' ') if self.focus == Panel::Log && self.merge_source().is_some() => {
                 self.toggle_log_mark()
             }
@@ -2859,7 +3036,7 @@ impl App {
             Panel::Files => Some(&mut self.files_filter),
             Panel::Log if self.log_paths.is_some() => None,
             Panel::Log => Some(&mut self.log_filter),
-            Panel::Info | Panel::Branches | Panel::Commands => None,
+            Panel::Info | Panel::Branches | Panel::Stash | Panel::Commands => None,
         }
     }
 
@@ -2879,7 +3056,7 @@ impl App {
             Panel::Files => self.file_selected = 0,
             Panel::Log if back => {}
             Panel::Log => self.log_selected = 0,
-            Panel::Info | Panel::Branches | Panel::Commands => {}
+            Panel::Info | Panel::Branches | Panel::Stash | Panel::Commands => {}
         }
         self.show_selected();
     }
@@ -2979,6 +3156,7 @@ impl App {
             (Panel::Files, areas.files),
             (Panel::Branches, areas.branches),
             (Panel::Log, areas.log),
+            (Panel::Stash, areas.stash),
             (Panel::Commands, areas.commands),
         ]
         .into_iter()
@@ -3039,6 +3217,7 @@ impl App {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::Stash { .. }) => return "type a name  Enter: stash and revert  Esc: cancel",
             Some(Popup::Patch { write: true, .. }) => return "Enter: write the patch  Esc: cancel",
             Some(Popup::Patch { .. }) => return "Enter: show what it changes  Esc: cancel",
             Some(Popup::DeleteBranch { .. }) => return "Enter: delete the branch  Esc: cancel",
@@ -3078,7 +3257,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
@@ -3090,7 +3269,7 @@ impl App {
                 "j/k: select  Enter: changed files  l: details  W: compare  U: update to  t: undo  w: reword  R: read again"
             }
             Panel::Info => {
-                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-5: panel  r: reload"
+                "Enter: switch working copy  u: update  C: cleanup  R: relocate  Tab/1-6: panel  r: reload"
             }
             Panel::Branches if self.browsing => {
                 "[/]: tabs  Enter: open  Backspace/h: up  v: at the Log's revision  o: check out  I: import  p: properties"
@@ -3098,6 +3277,7 @@ impl App {
             Panel::Branches => {
                 "[/]: tabs  j/k: select  Enter: log  Space: switch  M: merge  n: new  d: delete"
             }
+            Panel::Stash => "j/k: select  Space: put back and drop  d: drop  s in Files: stash",
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
@@ -3131,7 +3311,11 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Panel::Stash);
+        app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Info);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Panel::Stash);
         app.handle_key(key(KeyCode::BackTab));
         assert_eq!(app.focus, Panel::Log);
         app.handle_key(key(KeyCode::BackTab));
@@ -3975,7 +4159,7 @@ pub(crate) mod tests {
     #[test]
     fn four_focuses_the_command_log_and_at_hides_it() {
         let mut app = app();
-        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Char('6')));
         assert_eq!(app.focus, Panel::Commands);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Panel::Info);
@@ -3983,7 +4167,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('@')));
         assert!(!app.show_commands);
         assert_eq!(app.focus, Panel::Files);
-        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Char('6')));
         assert_eq!(app.focus, Panel::Files);
         app.handle_key(key(KeyCode::Char('@')));
         assert!(app.show_commands);
@@ -3999,7 +4183,7 @@ pub(crate) mod tests {
         assert!(app.follow_journal());
         assert!(!app.follow_journal());
         assert_eq!(app.command_selected, 4);
-        app.handle_key(key(KeyCode::Char('5')));
+        app.handle_key(key(KeyCode::Char('6')));
         assert_eq!(app.main, ["line 4"]);
         app.handle_key(key(KeyCode::Char('k')));
         assert_eq!(app.main, ["line 3"]);
@@ -4242,6 +4426,54 @@ pub(crate) mod tests {
         app.focus = Panel::Log;
         app.handle_key(key(KeyCode::Char('P')));
         assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn s_asks_for_a_stash_name_only_with_local_changes_and_a_state_folder() {
+        let mut app = app();
+        app.files = vec![FileStatus {
+            path: "a".into(),
+            item: Item::Modified,
+        }];
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.popup, None);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("No state folder to keep a stash in.")
+        );
+        let state = tempfile::tempdir().unwrap();
+        app.state_dir = Some(state.path().to_path_buf());
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Stash {
+                name: String::new()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.files.clear();
+        app.handle_key(key(KeyCode::Char('s')));
+        assert_eq!(app.message.as_deref(), Some("No local changes to stash."));
+    }
+
+    #[test]
+    fn the_stash_panel_shows_a_patch_and_d_asks_before_dropping_it() {
+        let mut app = app();
+        let state = tempfile::tempdir().unwrap();
+        app.state_dir = Some(state.path().to_path_buf());
+        let dir = app.stash_dir().unwrap();
+        crate::stash::save(&dir, "wip", "+new line\n").unwrap();
+        app.read_stashes();
+        app.handle_key(key(KeyCode::Char('5')));
+        assert_eq!(app.focus, Panel::Stash);
+        assert_eq!(app.main, ["+new line"]);
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(
+            matches!(&app.popup, Some(Popup::Confirm { question, .. }) if question.contains("wip"))
+        );
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(app.stashes.is_empty());
+        assert_eq!(app.main, Vec::<String>::new());
     }
 
     #[test]

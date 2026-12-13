@@ -1048,3 +1048,45 @@ fn shift_p_writes_a_patch_and_shift_f_applies_it_after_a_dry_run() {
     assert_eq!(app.message, None);
     assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a2\n");
 }
+
+#[test]
+fn s_stashes_the_local_changes_and_space_in_the_stash_puts_them_back() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "a2\n");
+    f.write("new.txt", "n\n");
+    f.svn(&["add", "-q", "new.txt"]);
+    let state = tempfile::tempdir().unwrap();
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.state_dir = Some(state.path().to_path_buf());
+    app.reload();
+    press(&mut app, KeyCode::Char('s'));
+    type_text(&mut app, "wip");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message.as_deref(), Some("Stashed as wip."));
+    assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a\n");
+    assert!(!f.wc.join("new.txt").exists());
+    assert!(app.files.is_empty(), "{:?}", app.files);
+    assert_eq!(app.stashes.len(), 1);
+    assert_eq!(app.stashes[0].name, "wip");
+
+    press(&mut app, KeyCode::Char('5'));
+    assert!(app.main.iter().any(|l| l.contains("+a2")), "{:?}", app.main);
+    press(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.message, None);
+    assert_eq!(std::fs::read_to_string(f.wc.join("a.txt")).unwrap(), "a2\n");
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("new.txt")).unwrap(),
+        "n\n"
+    );
+    assert!(app.stashes.is_empty());
+    let added = app.files.iter().find(|s| s.path == "new.txt").unwrap();
+    assert_eq!(added.item, lazy_svn::svn::Item::Added);
+}

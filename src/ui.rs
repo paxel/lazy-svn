@@ -19,6 +19,8 @@ pub struct Areas {
     pub files: Rect,
     pub branches: Rect,
     pub log: Rect,
+    /// The Stash panel under the Log.
+    pub stash: Rect,
     pub main: Rect,
     /// The command log under the main pane; empty while it is hidden.
     pub commands: Rect,
@@ -43,11 +45,12 @@ pub fn layout(area: Rect, show_commands: bool) -> Areas {
     } else {
         (right, Rect::default())
     };
-    let [info, files, branches, log] = Layout::vertical([
+    let [info, files, branches, log, stash] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Fill(2),
         Constraint::Fill(1),
         Constraint::Fill(2),
+        Constraint::Length(5),
     ])
     .areas(left);
     Areas {
@@ -55,6 +58,7 @@ pub fn layout(area: Rect, show_commands: bool) -> Areas {
         files,
         branches,
         log,
+        stash,
         main,
         commands,
         status,
@@ -67,6 +71,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_files(frame, app, areas.files);
     draw_branches(frame, app, areas.branches);
     draw_log(frame, app, areas.log);
+    draw_stash(frame, app, areas.stash);
     draw_main(frame, app, areas.main);
     if app.show_commands {
         draw_commands(frame, app, areas.commands);
@@ -251,6 +256,24 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Stash { name } => {
+            let lines = vec![
+                Line::from(
+                    "The marked files' changes, or all local changes, are saved and reverted.",
+                ),
+                Line::raw(""),
+                Line::from(format!("Name: {name}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Stash ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .wrap(Wrap { trim: false })
+                    .block(block),
+                area,
+            );
+        }
         Popup::Patch { write, path } => {
             let (title, what) = if *write {
                 (
@@ -399,12 +422,13 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Panel::Files => 2,
         Panel::Branches => 3,
         Panel::Log => 4,
-        Panel::Commands => 5,
+        Panel::Stash => 5,
+        Panel::Commands => 6,
     };
     let filter = match panel {
         Panel::Files => app.files_filter.as_str(),
         Panel::Log => app.log_filter.as_str(),
-        Panel::Info | Panel::Branches | Panel::Commands => "",
+        Panel::Info | Panel::Branches | Panel::Stash | Panel::Commands => "",
     };
     let typing = app.filtering && app.focus == panel;
     let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
@@ -581,6 +605,28 @@ fn draw_browse(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// The branches or tags of the project, or why there are none.
+fn draw_stash(frame: &mut Frame, app: &App, area: Rect) {
+    let items: Vec<ListItem> = if app.stashes.is_empty() {
+        vec![ListItem::new(Line::styled(
+            "No stash. s in Files stashes the local changes.",
+            Style::new().fg(Color::Gray),
+        ))]
+    } else {
+        app.stashes
+            .iter()
+            .map(|shelf| ListItem::new(shelf.name.clone()))
+            .collect()
+    };
+    let selected = (!app.stashes.is_empty()).then_some(app.stash_selected);
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.stash_selected, inner_rows(area)))
+        .with_selected(selected);
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Stash))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 fn draw_branches(frame: &mut Frame, app: &App, area: Rect) {
     if app.browsing {
         return draw_browse(frame, app, area);
@@ -870,9 +916,10 @@ pub(crate) mod tests {
     fn the_layout_splits_left_column_and_main_pane() {
         let areas = layout(Rect::new(0, 0, 100, 30), true);
         assert_eq!(areas.info, Rect::new(0, 0, 35, 4));
-        assert_eq!(areas.files, Rect::new(0, 4, 35, 10));
-        assert_eq!(areas.branches, Rect::new(0, 14, 35, 5));
-        assert_eq!(areas.log.bottom(), 29);
+        assert_eq!(areas.files, Rect::new(0, 4, 35, 8));
+        assert_eq!(areas.branches, Rect::new(0, 12, 35, 4));
+        assert_eq!(areas.log, Rect::new(0, 16, 35, 8));
+        assert_eq!(areas.stash, Rect::new(0, 24, 35, 5));
         assert_eq!(areas.main, Rect::new(35, 0, 65, 20));
         assert_eq!(areas.commands, Rect::new(35, 20, 65, 9));
         assert_eq!(areas.status, Rect::new(0, 29, 100, 1));
@@ -967,6 +1014,20 @@ pub(crate) mod tests {
         let screen = render(&app);
         assert!(screen.contains("No recent working copies."));
         assert!(screen.contains("Path: /x▏"));
+    }
+
+    #[test]
+    fn the_stash_panel_lists_the_stashes_or_says_how_to_make_one() {
+        let mut app = app();
+        assert!(render(&app).contains("[5] Stash"));
+        assert!(render(&app).contains("No stash."));
+        app.stashes = vec![crate::stash::Shelf {
+            file: "/s/1.patch".into(),
+            name: "half done".into(),
+        }];
+        assert!(render(&app).contains("half done"));
+        app.popup = Some(Popup::Stash { name: "wip".into() });
+        assert!(render(&app).contains("Name: wip▏"));
     }
 
     #[test]

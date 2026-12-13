@@ -7,5 +7,6 @@ pub mod cache;
 pub mod external;
 pub mod merge_tool;
 pub mod recent;
+pub mod stash;
 pub mod svn;
 pub mod ui;
