@@ -233,6 +233,8 @@ pub enum Popup {
         /// The name of a new property being typed.
         new_name: Option<String>,
     },
+    /// The comment of a lock on `paths` being typed.
+    Lock { paths: Vec<String>, comment: String },
     /// The name of a new stash of the local changes being typed.
     Stash { name: String },
     /// The patch file to write the local changes to, or to apply.
@@ -1574,7 +1576,14 @@ impl App {
             self.svn.status()
         };
         match files {
-            Ok(files) => self.files = files,
+            Ok(mut files) => {
+                // svn keeps a file that needs a lock read-only until it is locked.
+                for file in files.iter_mut().filter(|f| f.lock.is_none()) {
+                    file.needs_lock = std::fs::metadata(self.svn.dir().join(&file.path))
+                        .is_ok_and(|m| m.is_file() && m.permissions().readonly());
+                }
+                self.files = files;
+            }
             Err(e) => self.message = Some(e.to_string()),
         }
         let shown = self.file_rows().len();
@@ -2085,7 +2094,8 @@ impl App {
         };
         match text {
             Ok(text) => {
-                let view: Vec<String> = text.lines().map(str::to_string).collect();
+                let mut view: Vec<String> = self.lock_lines(&file);
+                view.extend(text.lines().map(str::to_string));
                 self.file_views.insert(file.path, view.clone());
                 view
             }
@@ -2093,6 +2103,45 @@ impl App {
                 self.message = Some(e);
                 Vec::new()
             }
+        }
+    }
+
+    /// What the main pane says about the lock of `file`, above its content: the
+    /// repository's lock, whoever holds it, for a file that is locked or needs a lock.
+    fn lock_lines(&mut self, file: &FileStatus) -> Vec<String> {
+        if file.lock.is_none() && !file.needs_lock {
+            return Vec::new();
+        }
+        let line = match self.svn.repository_lock(&file.path) {
+            Ok(Some(lock)) if lock.comment.is_empty() => format!("Locked by {}.", lock.owner),
+            Ok(Some(lock)) => format!("Locked by {}: {}", lock.owner, lock.comment),
+            Ok(None) => "Not locked; svn:needs-lock asks for a lock (K) before editing.".into(),
+            Err(e) => format!("The lock cannot be read: {}", e.to_string().trim()),
+        };
+        vec![line, String::new()]
+    }
+
+    /// Locks the marked files, or the selected one, after a popup for the comment; when
+    /// this working copy holds the lock of every one of them, gives the locks back.
+    fn toggle_lock(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let paths = self.targets();
+        if paths.is_empty() {
+            return;
+        }
+        let all_locked = paths
+            .iter()
+            .all(|p| self.files.iter().any(|f| &f.path == p && f.lock.is_some()));
+        if all_locked {
+            let result = self.svn.unlock(&paths);
+            self.after_change(result);
+        } else {
+            self.popup = Some(Popup::Lock {
+                paths,
+                comment: String::new(),
+            });
         }
     }
 
@@ -2348,6 +2397,14 @@ impl App {
                     self.after_change(result);
                 }
                 Typed::Edited => self.popup = Some(Popup::Ignore { folder, pattern }),
+            },
+            Popup::Lock { paths, mut comment } => match type_into(&mut comment, key) {
+                Typed::Esc => {}
+                Typed::Enter => {
+                    let result = self.svn.lock(comment.trim(), &paths);
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::Lock { paths, comment }),
             },
             Popup::Stash { mut name } => match type_into(&mut name, key) {
                 Typed::Esc => {}
@@ -3118,6 +3175,7 @@ impl App {
                 })
             }
             KeyCode::Char('v') => self.ask_changelist(),
+            KeyCode::Char('K') => self.toggle_lock(),
             KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
             KeyCode::Enter if self.focus == Panel::Branches => self.open_branch_log(),
             KeyCode::Enter if self.focus == Panel::Log && self.log_paths.is_none() => {
@@ -3342,6 +3400,7 @@ impl App {
                 return "Enter: save the message  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::Lock { .. }) => return "type a comment  Enter: lock  Esc: cancel",
             Some(Popup::Stash { .. }) => return "type a name  Enter: stash and revert  Esc: cancel",
             Some(Popup::Patch { write: true, .. }) => return "Enter: write the patch  Esc: cancel",
             Some(Popup::Patch { .. }) => return "Enter: show what it changes  Esc: cancel",
@@ -3382,7 +3441,7 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  v: changelist  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  p: properties  v: changelist  K: lock/unlock  s: stash  P/F: write/apply patch  L: history  b: blame  R: resolve  A: all files  /: filter"
             }
             Panel::Log if self.log_paths.is_some() => {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  t: undo  Esc: back"
@@ -4610,6 +4669,35 @@ pub(crate) mod tests {
                 message: String::new(),
                 changelist: Some("feat".into())
             })
+        );
+    }
+
+    #[test]
+    fn shift_k_asks_for_a_lock_comment_unless_every_target_is_locked_here() {
+        let mut app = app();
+        let mut locked = FileStatus::new("a", Item::Normal);
+        locked.lock = Some(crate::svn::Lock {
+            owner: "me".into(),
+            comment: String::new(),
+        });
+        app.files = vec![locked, FileStatus::new("b", Item::Normal)];
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('K')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Lock {
+                paths: vec!["b".into()],
+                comment: String::new()
+            })
+        );
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('k')));
+        app.handle_key(key(KeyCode::Char('K')));
+        assert_eq!(app.popup, None);
+        assert!(
+            app.command_lines()
+                .iter()
+                .any(|l| l.ends_with("unlock -- a"))
         );
     }
 

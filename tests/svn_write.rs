@@ -1134,3 +1134,44 @@ fn v_puts_files_into_a_changelist_and_c_on_its_header_commits_only_it() {
     assert_eq!(left, vec!["b.txt"]);
     assert_eq!(app.files[0].changelist, None);
 }
+
+#[test]
+fn shift_k_locks_a_file_that_needs_a_lock_and_gives_the_lock_back() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("a.txt", "a\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["propset", "-q", "svn:needs-lock", "*", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.svn(&["update", "-q"]);
+
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('A'));
+    select(&mut app, "a.txt");
+    assert!(app.selected_file().unwrap().needs_lock);
+    press(&mut app, KeyCode::Char('K'));
+    type_text(&mut app, "editing");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.message, None);
+    select(&mut app, "a.txt");
+    let file = app.selected_file().unwrap();
+    assert_eq!(file.lock.as_ref().unwrap().comment, "editing");
+    assert!(!file.needs_lock);
+    app.show_selected();
+    assert!(
+        app.main[0].starts_with("Locked by ") && app.main[0].ends_with(": editing"),
+        "{:?}",
+        app.main
+    );
+
+    press(&mut app, KeyCode::Char('K'));
+    assert_eq!(app.message, None);
+    select(&mut app, "a.txt");
+    let file = app.selected_file().unwrap();
+    assert_eq!(file.lock, None);
+    assert!(file.needs_lock);
+}

@@ -256,6 +256,21 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Lock { paths, comment } => {
+            let what = match paths.as_slice() {
+                [one] => one.clone(),
+                many => format!("{} files", many.len()),
+            };
+            let lines = vec![
+                Line::from(format!("Lock {what} in the repository.")),
+                Line::raw(""),
+                Line::from(format!("Comment: {comment}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Lock ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::Stash { name } => {
             let lines = vec![
                 Line::from(
@@ -612,6 +627,13 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
                     Style::new().fg(Color::Green),
                 ),
                 Span::raw(file.path.clone()),
+                if file.lock.is_some() {
+                    Span::styled(" [locked]", Style::new().fg(Color::Yellow))
+                } else if file.needs_lock {
+                    Span::styled(" [needs lock]", Style::new().fg(Color::Gray))
+                } else {
+                    Span::raw("")
+                },
             ]))
         })
         .collect();
@@ -1095,6 +1117,29 @@ pub(crate) mod tests {
             changelist: Some("feat".into()),
         });
         assert!(render(&app).contains("Commit changelist feat"));
+    }
+
+    #[test]
+    fn locked_files_and_files_that_need_a_lock_are_marked() {
+        let mut app = app();
+        let mut a = crate::svn::FileStatus::new("a.txt", Item::Normal);
+        a.lock = Some(crate::svn::Lock {
+            owner: "me".into(),
+            comment: String::new(),
+        });
+        let mut b = crate::svn::FileStatus::new("b.txt", Item::Normal);
+        b.needs_lock = true;
+        app.files = vec![a, b];
+        let screen = render(&app);
+        assert!(screen.contains("a.txt [locked]"));
+        assert!(screen.contains("b.txt [needs lock]"));
+        app.popup = Some(Popup::Lock {
+            paths: vec!["a.txt".into(), "b.txt".into()],
+            comment: "mine".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Lock 2 files in the repository."));
+        assert!(screen.contains("Comment: mine▏"));
     }
 
     #[test]

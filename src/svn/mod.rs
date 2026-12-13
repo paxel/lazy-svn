@@ -8,8 +8,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub use xml::{
-    ChangedPath, FileStatus, Info, Item, LogEntry, Property, parse_info, parse_log,
-    parse_properties, parse_status, parse_status_all,
+    ChangedPath, FileStatus, Info, Item, Lock, LogEntry, Property, parse_info, parse_lock,
+    parse_log, parse_properties, parse_status, parse_status_all,
 };
 
 /// What went wrong when running `svn`.
@@ -487,6 +487,22 @@ impl Svn {
     /// Commits the changes of the changelist `name`; the changelist is cleared.
     pub fn commit_changelist(&self, message: &str, name: &str) -> Result<String> {
         self.run(&["commit", "-m", message, "--changelist", name, "--", "."])
+    }
+
+    /// Locks `paths` in the repository with `comment`; a lock someone else holds is
+    /// left alone.
+    pub fn lock(&self, comment: &str, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["lock", "-m", comment, "--"], paths))
+    }
+
+    /// Gives back this working copy's locks on `paths`.
+    pub fn unlock(&self, paths: &[String]) -> Result<String> {
+        self.run(&with_paths(&["unlock", "--"], paths))
+    }
+
+    /// The lock the repository holds on `path`, whoever owns it.
+    pub fn repository_lock(&self, path: &str) -> Result<Option<Lock>> {
+        xml::parse_lock(&self.run(&["info", "--xml", "-r", "HEAD", "--", path])?)
     }
 
     /// Puts `paths` into the changelist `name`, out of any other.
