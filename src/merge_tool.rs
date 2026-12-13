@@ -1,4 +1,4 @@
-//! Whether svn has a merge tool to start for `svn resolve --accept launch`.
+//! Whether svn has a merge tool for its interactive resolver to start.
 
 use std::path::PathBuf;
 
@@ -26,7 +26,7 @@ pub fn has_merge_tool(svn_merge: Option<&str>, config: Option<&str>) -> bool {
         if line.starts_with('[') {
             in_helpers = line == "[helpers]";
         } else if in_helpers
-            && let Some((key, value)) = line.split_once('=')
+            && let Some((key, value)) = line.split_once(['=', ':'])
             && key.trim() == "merge-tool-cmd"
             && !value.trim().is_empty()
         {
@@ -36,12 +36,20 @@ pub fn has_merge_tool(svn_merge: Option<&str>, config: Option<&str>) -> bool {
     false
 }
 
-/// Whether this machine's svn has a merge tool set up.
+/// Whether this machine's svn has a merge tool set up, in `SVN_MERGE`, the user's
+/// config file or the system's (`/etc/subversion/config`).
 pub fn is_set_up() -> bool {
     let env = |name: &str| std::env::var(name).ok();
-    let config =
-        config_file(std::env::consts::OS, env).and_then(|file| std::fs::read_to_string(file).ok());
-    has_merge_tool(env("SVN_MERGE").as_deref(), config.as_deref())
+    let user = config_file(std::env::consts::OS, env);
+    let system =
+        (std::env::consts::OS != "windows").then(|| PathBuf::from("/etc/subversion/config"));
+    let config: String = [user, system]
+        .into_iter()
+        .flatten()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    has_merge_tool(env("SVN_MERGE").as_deref(), Some(&config))
 }
 
 #[cfg(test)]
@@ -60,6 +68,10 @@ mod tests {
             Some("[helpers]\n# merge-tool-cmd = meld\n")
         ));
         assert!(!has_merge_tool(None, None));
+        assert!(has_merge_tool(
+            None,
+            Some("[helpers]\nmerge-tool-cmd: meld\n")
+        ));
     }
 
     #[test]

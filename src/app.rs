@@ -1540,11 +1540,11 @@ impl App {
                         return;
                     }
                     KeyCode::Char('l') => {
+                        // svn 1.14 refuses `--accept launch`; its interactive resolver
+                        // starts the tool with `l`.
                         if crate::merge_tool::is_set_up() {
                             self.external = Some(External::Interactive {
-                                args: ["resolve", "--accept", "launch", "--", &path]
-                                    .map(str::to_string)
-                                    .to_vec(),
+                                args: ["resolve", "--", &path].map(str::to_string).to_vec(),
                             });
                         } else {
                             self.message = Some(crate::merge_tool::HOW_TO_SET_UP.to_string());
@@ -3911,9 +3911,7 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('l')));
         assert_eq!(app.popup, None);
         let launched = External::Interactive {
-            args: ["resolve", "--accept", "launch", "--", "a.txt"]
-                .map(str::to_string)
-                .to_vec(),
+            args: ["resolve", "--", "a.txt"].map(str::to_string).to_vec(),
         };
         if crate::merge_tool::is_set_up() {
             assert_eq!(app.external, Some(launched));
