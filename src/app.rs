@@ -1041,6 +1041,11 @@ impl App {
         self.show_selected();
     }
 
+    fn cleanup(&mut self) {
+        let result = self.svn.cleanup();
+        self.after_change(result);
+    }
+
     fn update(&mut self) {
         let result = self.svn.update();
         self.after_change(result);
@@ -1083,6 +1088,7 @@ impl App {
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
+            KeyCode::Char('C') => self.cleanup(),
             KeyCode::Char('R') if self.focus == Panel::Log => self.read_log_again(),
             KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
@@ -1305,7 +1311,7 @@ impl App {
                 "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
             }
             Panel::Info => {
-                "Enter: switch working copy  u: update  Tab/1-4: panel  r: reload  @: command log  q: quit"
+                "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
             }
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
@@ -2371,6 +2377,14 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Char('3')));
         app.handle_key(key(KeyCode::Char('e')));
         assert_eq!(app.external, None);
+    }
+
+    #[test]
+    fn shift_c_runs_svn_cleanup() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('C')));
+        assert!(app.command_lines().iter().any(|l| l == "svn cleanup"));
+        assert!(app.message.is_some());
     }
 
     #[test]

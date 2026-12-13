@@ -219,3 +219,17 @@ fn i_adds_a_pattern_to_the_folders_svn_ignore() {
         "*.log\nkeep.txt"
     );
 }
+
+#[test]
+fn shift_c_cleans_up_a_working_copy() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    let mut app = App::new(Svn::new(&f.wc));
+    app.reload();
+    press(&mut app, KeyCode::Char('C'));
+    assert_eq!(app.message, None);
+    assert!(app.command_lines().iter().any(|l| l == "svn cleanup"));
+}

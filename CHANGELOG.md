@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `m` in the Files panel renames or moves the selected file with `svn move`, from a popup with its path filled in ([lsvn-1025](https://github.com/paxel/lazy-svn/issues/28)).
 - `i` in the Files panel adds the selected file to its folder's `svn:ignore`, from a popup with the name filled in that can be edited into a pattern such as `*.log` ([lsvn-1026](https://github.com/paxel/lazy-svn/issues/29)).
 - `e` in the Files panel opens the selected file in `$EDITOR` and reloads when the editor exits ([lsvn-1027](https://github.com/paxel/lazy-svn/issues/30)).
+- `C` runs `svn cleanup`, which removes stale working-copy locks and finishes interrupted operations ([lsvn-1028](https://github.com/paxel/lazy-svn/issues/31)).
 
 ---
 

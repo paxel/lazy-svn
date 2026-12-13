@@ -298,6 +298,11 @@ impl Svn {
         self.run(&with_paths(&["revert", "--depth", "infinity", "--"], paths))
     }
 
+    /// Removes stale working-copy locks and finishes interrupted operations.
+    pub fn cleanup(&self) -> Result<String> {
+        self.run(&["cleanup"])
+    }
+
     /// Brings the whole working copy up to the newest revision. Conflicts are postponed.
     pub fn update(&self) -> Result<String> {
         self.run(&["update"])
