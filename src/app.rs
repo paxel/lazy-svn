@@ -10,6 +10,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Position, Rect};
 
 use crate::cache::LogStore;
+use crate::recent::{self, Recent};
 use crate::svn::{FileStatus, Info, Item, LogEntry, Svn, SvnError};
 use crate::ui::Areas;
 
@@ -42,6 +43,8 @@ pub enum Panel {
     Info,
     Files,
     Log,
+    /// The command log under the main pane; Tab passes it by.
+    Commands,
 }
 
 impl Panel {
@@ -50,6 +53,7 @@ impl Panel {
             Panel::Info => "Working copy",
             Panel::Files => "Files",
             Panel::Log => "Log",
+            Panel::Commands => "Command log",
         }
     }
 
@@ -57,7 +61,7 @@ impl Panel {
         match self {
             Panel::Info => Panel::Files,
             Panel::Files => Panel::Log,
-            Panel::Log => Panel::Info,
+            Panel::Log | Panel::Commands => Panel::Info,
         }
     }
 
@@ -66,6 +70,7 @@ impl Panel {
             Panel::Info => Panel::Log,
             Panel::Files => Panel::Info,
             Panel::Log => Panel::Files,
+            Panel::Commands => Panel::Log,
         }
     }
 }
@@ -79,6 +84,16 @@ pub enum Popup {
     ConfirmRevert { paths: Vec<String> },
     /// How to resolve the conflict of one file.
     Resolve { path: String },
+    /// The name or pattern added to the `svn:ignore` of `folder`.
+    Ignore { folder: String, pattern: String },
+    /// The new path of a file being renamed or moved.
+    Rename { from: String, to: String },
+    /// Picks a recent working copy, or takes a typed path, to switch to.
+    Switch {
+        entries: Vec<std::path::PathBuf>,
+        selected: usize,
+        path: String,
+    },
 }
 
 /// A program that needs the terminal for itself; the UI is left while it runs.
@@ -103,6 +118,27 @@ pub fn editor_command(editor: Option<String>, visual: Option<String>) -> Vec<Str
     } else {
         words
     }
+}
+
+/// What a key did to a one-line text being typed.
+enum Typed {
+    Enter,
+    Esc,
+    Edited,
+}
+
+/// Types `key` into `text`: characters are added, Backspace removes the last one.
+fn type_into(text: &mut String, key: KeyEvent) -> Typed {
+    match key.code {
+        KeyCode::Enter => return Typed::Enter,
+        KeyCode::Esc => return Typed::Esc,
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(c) => text.push(c),
+        _ => {}
+    }
+    Typed::Edited
 }
 
 /// Whether a revision's message, author or number (`r123`) contains `needle`,
@@ -142,6 +178,8 @@ pub struct App {
     pub info: Option<Info>,
     pub files: Vec<FileStatus>,
     pub file_selected: usize,
+    /// The Files panel lists every file of the working copy, not only the changes.
+    pub all_files: bool,
     /// Paths marked with Space; a commit takes these, or every change when empty.
     pub marks: BTreeSet<String>,
     pub popup: Option<Popup>,
@@ -163,6 +201,8 @@ pub struct App {
     log_loading: Option<(LogRead, Receiver<LogPage>)>,
     /// Where the log is kept between starts; `None` keeps nothing.
     pub cache_dir: Option<std::path::PathBuf>,
+    /// Where the recent working copies are kept; `None` keeps nothing.
+    pub state_dir: Option<std::path::PathBuf>,
     /// The stored log of the working copy's repository and path.
     log_store: Option<LogStore>,
     /// The last page was shorter than a full one: there is no older history.
@@ -176,6 +216,12 @@ pub struct App {
     pub main_focused: bool,
     /// Where the panels were drawn last, for half pages and the mouse.
     pub areas: Areas,
+    /// The command log is shown under the main pane; `@` hides and shows it.
+    pub show_commands: bool,
+    /// The selected line of the command log.
+    pub command_selected: usize,
+    /// How many journal lines the command log has taken in, to follow new ones.
+    journal_seen: usize,
     /// The last error, shown in the status line until the next key.
     pub message: Option<String>,
     pub quit: bool,
@@ -189,6 +235,7 @@ impl App {
             info: None,
             files: Vec::new(),
             file_selected: 0,
+            all_files: false,
             marks: BTreeSet::new(),
             popup: None,
             external: None,
@@ -201,6 +248,7 @@ impl App {
             saved_log: None,
             log_loading: None,
             cache_dir: None,
+            state_dir: None,
             log_store: None,
             log_done: false,
             main: Vec::new(),
@@ -208,8 +256,168 @@ impl App {
             main_scroll: 0,
             main_focused: false,
             areas: Areas::default(),
+            show_commands: true,
+            command_selected: 0,
+            journal_seen: 0,
             message: None,
             quit: false,
+        }
+    }
+
+    /// Writes the startup lines into the command log: versions, folders, where the keys are.
+    pub fn welcome(&mut self) {
+        let journal = self.svn.journal().clone();
+        let version = self.svn.version();
+        journal.push(format!("lazysvn {}", env!("CARGO_PKG_VERSION")));
+        journal.push("Inspired by Jesse Duffield's lazygit");
+        match version {
+            Ok(version) => journal.push(format!("svn client {version}")),
+            Err(_) => journal.push("svn client: version unknown"),
+        }
+        journal.push(match &self.cache_dir {
+            Some(dir) => format!("Cache folder: {}", dir.display()),
+            None => "Cache folder: none, the log is not stored".to_string(),
+        });
+        journal.push(match &self.state_dir {
+            Some(dir) => format!("State folder: {}", dir.display()),
+            None => "State folder: none, recent working copies are not kept".to_string(),
+        });
+        journal.push("The status line shows the keys of the focused panel; @ hides this log.");
+        self.follow_journal();
+    }
+
+    /// Takes in new journal lines: the selection follows them when it was on the last
+    /// line or the command log is not focused. Returns whether there were new lines.
+    pub fn follow_journal(&mut self) -> bool {
+        let len = self.svn.journal().len();
+        if len == self.journal_seen {
+            return false;
+        }
+        let at_end = self.command_selected.saturating_add(1) >= self.journal_seen;
+        if at_end || self.focus != Panel::Commands {
+            self.command_selected = len.saturating_sub(1);
+        }
+        self.journal_seen = len;
+        true
+    }
+
+    /// The lines of the command log.
+    pub fn command_lines(&self) -> Vec<String> {
+        self.svn.journal().lines()
+    }
+
+    /// Puts the working copy first in the list of recent ones.
+    pub fn remember_working_copy(&mut self) {
+        let Some(recent) = self.state_dir.as_deref().map(Recent::new) else {
+            return;
+        };
+        let dir = self.svn.dir();
+        let path = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if let Err(e) = recent.write(&recent::remember(recent.read(), path)) {
+            self.message = Some(format!(
+                "cannot keep the recent working copies in {}: {e}",
+                recent.file().display()
+            ));
+        }
+    }
+
+    /// Opens the switch popup with the recent working copies that still exist; the
+    /// others are dropped from the list.
+    fn open_switch(&mut self) {
+        let mut entries = Vec::new();
+        if let Some(recent) = self.state_dir.as_deref().map(Recent::new) {
+            let all = recent.read();
+            entries = all
+                .iter()
+                .filter(|p| recent::is_working_copy(p))
+                .cloned()
+                .collect();
+            if entries.len() < all.len()
+                && let Err(e) = recent.write(&entries)
+            {
+                self.message = Some(format!(
+                    "cannot keep the recent working copies in {}: {e}",
+                    recent.file().display()
+                ));
+            }
+        }
+        self.popup = Some(Popup::Switch {
+            entries,
+            selected: 0,
+            path: String::new(),
+        });
+    }
+
+    /// Switches lazysvn to the working copy at `path`, which stays as it is when `path`
+    /// is not one.
+    pub fn switch_to(&mut self, path: std::path::PathBuf) {
+        if !path.is_dir() {
+            self.message = Some(format!("{} is not a folder.", path.display()));
+            return;
+        }
+        let svn = self.svn.at(&path);
+        if let Err(e) = svn.info() {
+            self.message = Some(e.to_string());
+            return;
+        }
+        svn.journal()
+            .push(format!("── switched to {} ──", path.display()));
+        self.svn = svn;
+        self.marks.clear();
+        self.files_filter.clear();
+        self.log_filter.clear();
+        self.filtering = false;
+        self.file_selected = 0;
+        self.main_focused = false;
+        self.focus = Panel::Files;
+        self.remember_working_copy();
+        self.reload();
+    }
+
+    fn handle_switch_key(
+        &mut self,
+        entries: Vec<std::path::PathBuf>,
+        mut selected: usize,
+        mut path: String,
+        key: KeyEvent,
+    ) {
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let target = if path.trim().is_empty() {
+                    entries.get(selected).cloned()
+                } else {
+                    Some(std::path::PathBuf::from(path.trim()))
+                };
+                match target {
+                    Some(target) => return self.switch_to(target),
+                    None => self.message = Some("Type the path of a working copy.".into()),
+                }
+            }
+            KeyCode::Down => {
+                selected = selected
+                    .saturating_add(1)
+                    .min(entries.len().saturating_sub(1))
+            }
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Backspace => {
+                path.pop();
+            }
+            KeyCode::Char(c) => path.push(c),
+            _ => {}
+        }
+        self.popup = Some(Popup::Switch {
+            entries,
+            selected,
+            path,
+        });
+    }
+
+    /// Hides or shows the command log; a hidden log gives the focus back to the files.
+    fn toggle_commands(&mut self) {
+        self.show_commands = !self.show_commands;
+        if !self.show_commands && self.focus == Panel::Commands {
+            self.focus(Panel::Files);
         }
     }
 
@@ -220,14 +428,7 @@ impl App {
             Ok(info) => self.info = Some(info),
             Err(e) => self.message = Some(e.to_string()),
         }
-        match self.svn.status() {
-            Ok(files) => self.files = files,
-            Err(e) => self.message = Some(e.to_string()),
-        }
-        let shown = self.visible_files().len();
-        self.file_selected = self.file_selected.min(shown.saturating_sub(1));
-        let files = &self.files;
-        self.marks.retain(|m| files.iter().any(|f| &f.path == m));
+        self.read_files();
         self.log.clear();
         self.log_selected = 0;
         self.log_done = false;
@@ -236,6 +437,34 @@ impl App {
         self.saved_log = None;
         self.log_store = self.open_log_store();
         self.load_stored_log();
+        self.show_selected();
+    }
+
+    /// Reads the Files list: the changes, or every file when `all_files` is on.
+    fn read_files(&mut self) {
+        let files = if self.all_files {
+            self.svn.status_all()
+        } else {
+            self.svn.status()
+        };
+        match files {
+            Ok(files) => self.files = files,
+            Err(e) => self.message = Some(e.to_string()),
+        }
+        let shown = self.visible_files().len();
+        self.file_selected = self.file_selected.min(shown.saturating_sub(1));
+        let files = &self.files;
+        self.marks.retain(|m| files.iter().any(|f| &f.path == m));
+    }
+
+    /// Switches the Files list between the changes and every file.
+    fn toggle_all_files(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        self.all_files = !self.all_files;
+        self.file_selected = 0;
+        self.read_files();
         self.show_selected();
     }
 
@@ -311,13 +540,14 @@ impl App {
 
     /// Takes a finished log page, if any. Returns whether the screen changed.
     pub fn tick(&mut self) -> bool {
+        let journal = self.follow_journal();
         let Some((read, receiver)) = &self.log_loading else {
-            return false;
+            return journal;
         };
         let read = *read;
         let page = match receiver.try_recv() {
             Ok(page) => page,
-            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Empty) => return journal,
             Err(TryRecvError::Disconnected) => {
                 Err(SvnError::Parse("the log reader stopped".into()))
             }
@@ -434,6 +664,12 @@ impl App {
         self.main = match self.focus {
             Panel::Files => self.file_view(),
             Panel::Log => self.log_view(),
+            Panel::Commands => self
+                .command_lines()
+                .get(self.command_selected)
+                .cloned()
+                .into_iter()
+                .collect(),
             Panel::Info => Vec::new(),
         };
     }
@@ -446,9 +682,11 @@ impl App {
             return view.clone();
         }
         let text = match file.item {
-            Item::Unversioned => {
+            Item::Unversioned | Item::Normal => {
                 let path = self.svn.dir().join(&file.path);
-                if path.is_dir() {
+                if path.is_dir() && file.item == Item::Normal {
+                    Ok("(directory)".to_string())
+                } else if path.is_dir() {
                     Ok("(unversioned directory)".to_string())
                 } else {
                     std::fs::read(&path)
@@ -476,6 +714,7 @@ impl App {
         match self.focus {
             Panel::Files => Some((self.file_selected, self.visible_files().len())),
             Panel::Log => Some((self.log_selected, self.visible_log().len())),
+            Panel::Commands => Some((self.command_selected, self.svn.journal().len())),
             Panel::Info => None,
         }
     }
@@ -499,6 +738,7 @@ impl App {
                     self.load_log_page();
                 }
             }
+            Panel::Commands => self.command_selected = index,
             Panel::Info => {}
         }
         self.show_selected();
@@ -523,6 +763,7 @@ impl App {
         let area = match self.focus {
             Panel::Files => self.areas.files,
             Panel::Log => self.areas.log,
+            Panel::Commands => self.areas.commands,
             Panel::Info => self.areas.info,
         };
         half_page(area.height)
@@ -605,6 +846,40 @@ impl App {
                 let result = self.svn.resolve(&path, accept);
                 self.after_change(result);
             }
+            Popup::Switch {
+                entries,
+                selected,
+                path,
+            } => self.handle_switch_key(entries, selected, path, key),
+            Popup::Ignore {
+                folder,
+                mut pattern,
+            } => match type_into(&mut pattern, key) {
+                Typed::Esc => {}
+                Typed::Enter if pattern.trim().is_empty() || pattern.contains('/') => {
+                    self.message = Some(
+                        "Type a name or pattern without /; it applies to the file's folder.".into(),
+                    );
+                    self.popup = Some(Popup::Ignore { folder, pattern });
+                }
+                Typed::Enter => {
+                    let result = self.svn.ignore(&folder, pattern.trim());
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::Ignore { folder, pattern }),
+            },
+            Popup::Rename { from, mut to } => match type_into(&mut to, key) {
+                Typed::Esc => {}
+                Typed::Enter if to.trim().is_empty() || to.trim() == from => {
+                    self.message = Some("Type a new path first.".into());
+                    self.popup = Some(Popup::Rename { from, to });
+                }
+                Typed::Enter => {
+                    let result = self.svn.rename(&from, to.trim());
+                    self.after_change(result);
+                }
+                Typed::Edited => self.popup = Some(Popup::Rename { from, to }),
+            },
             Popup::ConfirmRevert { paths } => {
                 if key.code == KeyCode::Char('y') {
                     let result = self.svn.revert(&paths);
@@ -684,6 +959,55 @@ impl App {
         }
     }
 
+    /// Opens the selected file in the editor; the main loop reloads when it exits.
+    fn edit_selected(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let Some(file) = self.selected_file() else {
+            return;
+        };
+        let path = self.svn.dir().join(&file.path);
+        if path.is_file() {
+            self.external = Some(External::Edit { path });
+        } else {
+            self.message = Some(format!("{} is not a file to edit.", file.path));
+        }
+    }
+
+    /// Opens the ignore popup with the selected file's name filled in.
+    fn ask_ignore(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        let Some(file) = self.selected_file() else {
+            return;
+        };
+        let path = std::path::Path::new(&file.path);
+        let pattern = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let folder = match path.parent().map(|p| p.to_string_lossy().into_owned()) {
+            Some(parent) if !parent.is_empty() => parent,
+            _ => ".".to_string(),
+        };
+        self.popup = Some(Popup::Ignore { folder, pattern });
+    }
+
+    /// Opens the rename popup with the selected file's path filled in.
+    fn ask_rename(&mut self) {
+        if self.focus != Panel::Files {
+            return;
+        }
+        if let Some(file) = self.selected_file() {
+            self.popup = Some(Popup::Rename {
+                from: file.path.clone(),
+                to: file.path.clone(),
+            });
+        }
+    }
+
     fn ask_resolve(&mut self) {
         if self.focus != Panel::Files {
             return;
@@ -721,6 +1045,11 @@ impl App {
         self.show_selected();
     }
 
+    fn cleanup(&mut self) {
+        let result = self.svn.cleanup();
+        self.after_change(result);
+    }
+
     fn update(&mut self) {
         let result = self.svn.update();
         self.after_change(result);
@@ -747,6 +1076,8 @@ impl App {
             KeyCode::Char('1') => self.focus(Panel::Info),
             KeyCode::Char('2') => self.focus(Panel::Files),
             KeyCode::Char('3') => self.focus(Panel::Log),
+            KeyCode::Char('4') if self.show_commands => self.focus(Panel::Commands),
+            KeyCode::Char('@') => self.toggle_commands(),
             KeyCode::Char('r') => self.reload(),
             KeyCode::Char('d') if control(key) => self.move_by(self.half_list(), true),
             KeyCode::Char('u') if control(key) => self.move_by(self.half_list(), false),
@@ -754,9 +1085,14 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
+            KeyCode::Char('A') => self.toggle_all_files(),
+            KeyCode::Char('m') => self.ask_rename(),
+            KeyCode::Char('i') => self.ask_ignore(),
+            KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
+            KeyCode::Char('C') => self.cleanup(),
             KeyCode::Char('R') if self.focus == Panel::Log => self.read_log_again(),
             KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
@@ -764,6 +1100,7 @@ impl App {
                     message: String::new(),
                 })
             }
+            KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
             KeyCode::Enter | KeyCode::Char('l') => self.main_focused = true,
             KeyCode::Char('/') => self.filtering = self.filter_mut().is_some(),
             KeyCode::Esc => self.set_filter(String::new()),
@@ -780,7 +1117,7 @@ impl App {
         match self.focus {
             Panel::Files => Some(&mut self.files_filter),
             Panel::Log => Some(&mut self.log_filter),
-            Panel::Info => None,
+            Panel::Info | Panel::Commands => None,
         }
     }
 
@@ -800,7 +1137,7 @@ impl App {
             Panel::Files => self.file_selected = 0,
             Panel::Log if back => {}
             Panel::Log => self.log_selected = 0,
-            Panel::Info => {}
+            Panel::Info | Panel::Commands => {}
         }
         self.show_selected();
     }
@@ -899,6 +1236,7 @@ impl App {
             (Panel::Info, areas.info),
             (Panel::Files, areas.files),
             (Panel::Log, areas.log),
+            (Panel::Commands, areas.commands),
         ]
         .into_iter()
         .find(|(_, area)| area.contains(at));
@@ -950,6 +1288,11 @@ impl App {
                 return "Enter: commit  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
+            Some(Popup::Rename { .. }) => return "Enter: rename or move  Esc: cancel",
+            Some(Popup::Ignore { .. }) => return "Enter: add to svn:ignore  Esc: cancel",
+            Some(Popup::Switch { .. }) => {
+                return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
+            }
             Some(Popup::Resolve { .. }) => {
                 return "m: keep mine  t: take theirs  r: mark resolved  e: edit  Esc: cancel";
             }
@@ -966,12 +1309,15 @@ impl App {
         }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  /: filter  q: quit"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  e: edit  m: move  i: ignore  R: resolve  A: all files  /: filter"
             }
             Panel::Log => {
                 "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
             }
-            Panel::Info => "u: update  Tab/1-3: panel  r: reload  q: quit",
+            Panel::Info => {
+                "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
+            }
+            Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
 }
@@ -1315,7 +1661,7 @@ pub(crate) mod tests {
     fn ctrl_d_and_ctrl_u_move_half_the_list() {
         let mut app = app();
         many_files(&mut app, 30);
-        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
+        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30), true);
         // The Files panel is 13 rows high: 11 inside the border, half of it 5.
         app.handle_key(ctrl('d'));
         assert_eq!(app.file_selected, 5);
@@ -1337,16 +1683,16 @@ pub(crate) mod tests {
     #[test]
     fn the_focused_main_pane_jumps_too() {
         let mut app = app();
-        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
+        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30), true);
         app.main = (0..100).map(|i| i.to_string()).collect();
         app.main_focused = true;
         app.handle_key(key(KeyCode::Char('G')));
-        // 29 rows high, 27 inside the border: the last line is at the bottom.
-        assert_eq!(app.main_scroll, 73);
+        // 20 rows high, 18 inside the border: the last line is at the bottom.
+        assert_eq!(app.main_scroll, 82);
         app.handle_key(key(KeyCode::Char('g')));
         assert_eq!(app.main_scroll, 0);
         app.handle_key(ctrl('d'));
-        assert_eq!(app.main_scroll, 13);
+        assert_eq!(app.main_scroll, 9);
         app.handle_key(ctrl('u'));
         assert_eq!(app.main_scroll, 0);
         app.handle_key(key(KeyCode::End));
@@ -1711,7 +2057,7 @@ pub(crate) mod tests {
     }
 
     fn screen(app: &mut App) {
-        app.areas = crate::ui::layout(Rect::new(0, 0, 100, 30));
+        app.areas = crate::ui::layout(Rect::new(0, 0, 100, 30), true);
     }
 
     #[test]
@@ -1787,6 +2133,267 @@ pub(crate) mod tests {
         app.filtering = true;
         app.handle_mouse(click(3, 1));
         assert_eq!(app.focus, Panel::Files);
+    }
+
+    #[test]
+    fn four_focuses_the_command_log_and_at_hides_it() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.focus, Panel::Commands);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Panel::Info);
+        app.focus = Panel::Commands;
+        app.handle_key(key(KeyCode::Char('@')));
+        assert!(!app.show_commands);
+        assert_eq!(app.focus, Panel::Files);
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.focus, Panel::Files);
+        app.handle_key(key(KeyCode::Char('@')));
+        assert!(app.show_commands);
+    }
+
+    #[test]
+    fn the_command_log_follows_new_lines_unless_scrolled_back() {
+        let mut app = app();
+        let journal = app.svn.journal().clone();
+        for i in 0..5 {
+            journal.push(format!("line {i}"));
+        }
+        assert!(app.follow_journal());
+        assert!(!app.follow_journal());
+        assert_eq!(app.command_selected, 4);
+        app.handle_key(key(KeyCode::Char('4')));
+        assert_eq!(app.main, ["line 4"]);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(app.main, ["line 3"]);
+        journal.push("line 5");
+        assert!(app.tick());
+        assert_eq!(app.command_selected, 3);
+        app.handle_key(key(KeyCode::Char('G')));
+        journal.push("line 6");
+        app.follow_journal();
+        assert_eq!(app.command_selected, 6);
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(!app.filtering);
+    }
+
+    #[test]
+    fn a_click_or_the_wheel_on_the_command_log_focuses_it() {
+        let mut app = app();
+        screen(&mut app);
+        let journal = app.svn.journal().clone();
+        for i in 0..3 {
+            journal.push(format!("line {i}"));
+        }
+        app.follow_journal();
+        // The command log starts at row 20; its first line is drawn on row 21.
+        app.handle_mouse(click(50, 21));
+        assert_eq!(app.focus, Panel::Commands);
+        assert_eq!(app.command_selected, 0);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 22));
+        assert_eq!(app.command_selected, 1);
+        app.show_commands = false;
+        app.areas = crate::ui::layout(Rect::new(0, 0, 100, 30), false);
+        app.handle_mouse(click(50, 21));
+        assert!(app.main_focused);
+    }
+
+    #[test]
+    fn welcome_names_the_version_and_the_cache_folder() {
+        let mut app = app();
+        app.cache_dir = Some("/tmp/c/lazysvn".into());
+        app.welcome();
+        let lines = app.command_lines();
+        assert!(lines.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
+        assert!(lines.contains(&"Cache folder: /tmp/c/lazysvn".to_string()));
+        assert_eq!(app.command_selected, lines.len() - 1);
+    }
+
+    #[test]
+    fn enter_on_the_working_copy_opens_the_switch_popup_without_gone_entries() {
+        let state = tempfile::tempdir().unwrap();
+        let wc = state.path().join("wc");
+        std::fs::create_dir_all(wc.join(".svn")).unwrap();
+        let gone = state.path().join("gone");
+        let recent = Recent::new(state.path());
+        recent.write(&[gone, wc.clone()]).unwrap();
+        let mut app = app();
+        app.state_dir = Some(state.path().to_path_buf());
+        app.handle_key(key(KeyCode::Char('1')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.main_focused);
+        assert_eq!(
+            app.popup,
+            Some(Popup::Switch {
+                entries: vec![wc.clone()],
+                selected: 0,
+                path: String::new()
+            })
+        );
+        assert_eq!(recent.read(), vec![wc]);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char('q')));
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(!app.quit);
+        assert!(matches!(&app.popup, Some(Popup::Switch { selected: 0, path, .. }) if path == "q"));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn switching_to_a_folder_that_is_no_working_copy_keeps_the_current_one() {
+        let mut app = app();
+        app.popup = Some(Popup::Switch {
+            entries: Vec::new(),
+            selected: 0,
+            path: String::new(),
+        });
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Type the path of a working copy.")
+        );
+        assert!(app.popup.is_some());
+        for c in "/nonexistent/wc".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.popup, None);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("/nonexistent/wc is not a folder.")
+        );
+        assert_eq!(app.svn.dir(), std::path::Path::new("/nonexistent"));
+    }
+
+    #[test]
+    fn the_working_copy_is_remembered_in_the_state_folder() {
+        let state = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.remember_working_copy();
+        app.state_dir = Some(state.path().join("lazysvn"));
+        app.remember_working_copy();
+        let recent = Recent::new(&state.path().join("lazysvn"));
+        assert_eq!(
+            recent.read(),
+            vec![std::path::PathBuf::from("/nonexistent")]
+        );
+        assert_eq!(app.message, None);
+    }
+
+    #[test]
+    fn shift_a_in_the_files_switches_to_every_file_and_back() {
+        let mut app = app();
+        files(&mut app);
+        app.file_selected = 2;
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(app.all_files);
+        assert_eq!(app.file_selected, 0);
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(!app.all_files);
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('A')));
+        assert!(!app.all_files);
+    }
+
+    #[test]
+    fn m_opens_the_rename_popup_with_the_path_filled_in() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Rename {
+                from: "b".into(),
+                to: "b".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.message.as_deref(), Some("Type a new path first."));
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(!app.quit);
+        assert!(matches!(&app.popup, Some(Popup::Rename { to, .. }) if to == "q"));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('m')));
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn i_opens_the_ignore_popup_with_the_name_and_its_folder() {
+        let mut app = app();
+        app.files = vec![FileStatus {
+            path: "build/out.log".into(),
+            item: Item::Unversioned,
+        }];
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(
+            app.popup,
+            Some(Popup::Ignore {
+                folder: "build".into(),
+                pattern: "out.log".into()
+            })
+        );
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(
+            app.message
+                .as_deref()
+                .is_some_and(|m| m.contains("without /"))
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+        app.files[0].path = "top.log".into();
+        app.handle_key(key(KeyCode::Char('i')));
+        assert!(matches!(&app.popup, Some(Popup::Ignore { folder, .. }) if folder == "."));
+    }
+
+    #[test]
+    fn e_opens_the_selected_file_but_not_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let mut app = App::new(Svn::new(dir.path()));
+        app.files = ["a.txt", "sub", "gone.txt"]
+            .iter()
+            .map(|p| FileStatus {
+                path: p.to_string(),
+                item: Item::Normal,
+            })
+            .collect();
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(
+            app.external,
+            Some(External::Edit {
+                path: dir.path().join("a.txt")
+            })
+        );
+        app.external = None;
+        for _ in 0..2 {
+            app.handle_key(key(KeyCode::Char('j')));
+            app.handle_key(key(KeyCode::Char('e')));
+            assert_eq!(app.external, None);
+            assert!(
+                app.message
+                    .as_deref()
+                    .is_some_and(|m| m.ends_with("is not a file to edit."))
+            );
+        }
+        app.handle_key(key(KeyCode::Char('3')));
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.external, None);
+    }
+
+    #[test]
+    fn shift_c_runs_svn_cleanup() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Char('C')));
+        assert!(app.command_lines().iter().any(|l| l == "svn cleanup"));
+        assert!(app.message.is_some());
     }
 
     #[test]

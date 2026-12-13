@@ -4,22 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.2.0]
+## [0.3.0]
 
 ### Added
-- Enter or `l` moves into the main pane, where `j`/`k` scroll the diff or the revision line by line; Esc or `h` goes back ([lsvn-1012](https://github.com/paxel/lazy-svn/issues/14)).
-- `g`/Home and `G`/End jump to the first and last row, Ctrl-d/Ctrl-u move half a page, in the lists and in the main pane ([lsvn-1013](https://github.com/paxel/lazy-svn/issues/15)).
-- `/` filters the Files list by path and the Log by message, author or revision, ignoring case; Esc clears the filter ([lsvn-1014](https://github.com/paxel/lazy-svn/issues/16)).
-- Moving through the Files list runs `svn diff` only once per file until `r` or a change to the working copy ([lsvn-1018](https://github.com/paxel/lazy-svn/issues/20)).
-- The log is kept on disk per repository in the cache folder (`~/.cache/lazysvn` on Linux), so a start shows it at once and asks the server only for newer revisions ([lsvn-1019](https://github.com/paxel/lazy-svn/issues/21)).
-- `--no-cache` neither reads nor writes the stored log for that start ([lsvn-1021](https://github.com/paxel/lazy-svn/issues/23)).
-- `R` in the Log panel drops the stored log and reads it again from the server, for log messages edited after the commit ([lsvn-1020](https://github.com/paxel/lazy-svn/issues/22)).
-- Enter in the Log filter searches the whole history on the server (`svn log --search`), and Esc goes back to the log ([lsvn-1015](https://github.com/paxel/lazy-svn/issues/17)).
-- Mouse support: a click focuses a panel and selects a row, a click on the main pane focuses it, and the wheel scrolls the list or the main pane under the pointer ([lsvn-1016](https://github.com/paxel/lazy-svn/issues/18)).
-- `--no-mouse` leaves the mouse to the terminal, so text can be selected and copied by dragging ([lsvn-1017](https://github.com/paxel/lazy-svn/issues/19)).
-
-### Fixed
-- Scrolling to the end of a log whose length is a multiple of 100 no longer shows svn error E195012 ([lsvn-1019](https://github.com/paxel/lazy-svn/issues/21)).
+- A command log under the main pane lists every svn command lazysvn runs and the first line of each error, and starts with the lazysvn and svn versions; `4` focuses it, `@` hides and shows it ([lsvn-1023](https://github.com/paxel/lazy-svn/issues/26)).
+- Enter on the working copy panel opens a list of recently opened working copies, newest first, and a line to type any path; lazysvn switches to the one chosen (the list is kept in the state folder, `~/.local/state/lazysvn` on Linux) ([lsvn-1022](https://github.com/paxel/lazy-svn/issues/25)).
+- `A` in the Files panel switches between the changes and every file of the working copy, read locally with `svn status -v`; unchanged files show their content ([lsvn-1024](https://github.com/paxel/lazy-svn/issues/27)).
+- `m` in the Files panel renames or moves the selected file with `svn move`, from a popup with its path filled in ([lsvn-1025](https://github.com/paxel/lazy-svn/issues/28)).
+- `i` in the Files panel adds the selected file to its folder's `svn:ignore`, from a popup with the name filled in that can be edited into a pattern such as `*.log` ([lsvn-1026](https://github.com/paxel/lazy-svn/issues/29)).
+- `e` in the Files panel opens the selected file in `$EDITOR` and reloads when the editor exits ([lsvn-1027](https://github.com/paxel/lazy-svn/issues/30)).
+- `C` runs `svn cleanup`, which removes stale working-copy locks and finishes interrupted operations ([lsvn-1028](https://github.com/paxel/lazy-svn/issues/31)).
 
 ---
 

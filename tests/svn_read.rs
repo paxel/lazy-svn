@@ -152,3 +152,58 @@ fn log_search_finds_old_revisions_on_the_server() {
         vec![4]
     );
 }
+
+#[test]
+fn switching_working_copies_reads_the_new_one_and_remembers_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let first = Fixture::new();
+    let second = Fixture::new();
+    second.write("only-here.txt", "x\n");
+    let state = tempfile::tempdir().unwrap();
+    let mut app = lazy_svn::app::App::new(Svn::new(&first.wc));
+    app.state_dir = Some(state.path().to_path_buf());
+    app.remember_working_copy();
+    app.reload();
+    assert!(app.files.is_empty());
+
+    app.switch_to(second.wc.clone());
+    assert_eq!(app.svn.dir(), second.wc.as_path());
+    assert_eq!(app.files.len(), 1);
+    let lines = app.command_lines();
+    assert!(lines.iter().any(|l| l.starts_with("── switched to ")));
+    let recent = lazy_svn::recent::Recent::new(state.path()).read();
+    assert_eq!(recent.first(), Some(&second.wc.canonicalize().unwrap()));
+    assert_eq!(recent.len(), 2);
+}
+
+#[test]
+fn every_file_lists_unchanged_files_and_shows_their_content() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    f.write("same.txt", "unchanged\n");
+    f.svn(&["add", "-q", "same.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add same"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    assert!(app.files.is_empty());
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(
+        ratatui::crossterm::event::KeyCode::Char('A'),
+    ));
+    let listed: Vec<(&str, Item)> = app
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.item.clone()))
+        .collect();
+    assert_eq!(listed, [(".", Item::Normal), ("same.txt", Item::Normal)]);
+    assert_eq!(app.main, ["(directory)"]);
+    app.handle_key(ratatui::crossterm::event::KeyEvent::from(
+        ratatui::crossterm::event::KeyCode::Char('j'),
+    ));
+    assert_eq!(app.main, ["unchanged"]);
+}

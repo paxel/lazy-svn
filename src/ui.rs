@@ -16,14 +16,29 @@ pub struct Areas {
     pub files: Rect,
     pub log: Rect,
     pub main: Rect,
+    /// The command log under the main pane; empty while it is hidden.
+    pub commands: Rect,
     pub status: Rect,
 }
 
-/// Splits the screen `area` into the panels, the main pane and the status line.
-pub fn layout(area: Rect) -> Areas {
+/// The rows of the command log, borders included: seven lines of text, enough for the
+/// startup lines.
+const COMMANDS_HEIGHT: u16 = 9;
+
+/// Splits the screen `area` into the panels, the main pane, the command log when
+/// `show_commands`, and the status line.
+pub fn layout(area: Rect, show_commands: bool) -> Areas {
     let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-    let [left, main] =
+    let [left, right] =
         Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
+    let (main, commands) = if show_commands {
+        let [main, commands] =
+            Layout::vertical([Constraint::Min(3), Constraint::Length(COMMANDS_HEIGHT)])
+                .areas(right);
+        (main, commands)
+    } else {
+        (right, Rect::default())
+    };
     let [info, files, log] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Percentage(50),
@@ -35,16 +50,20 @@ pub fn layout(area: Rect) -> Areas {
         files,
         log,
         main,
+        commands,
         status,
     }
 }
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    let areas = layout(frame.area());
+    let areas = layout(frame.area(), app.show_commands);
     draw_info(frame, app, areas.info);
     draw_files(frame, app, areas.files);
     draw_log(frame, app, areas.log);
     draw_main(frame, app, areas.main);
+    if app.show_commands {
+        draw_commands(frame, app, areas.commands);
+    }
     draw_status(frame, app, areas.status);
     if let Some(popup) = &app.popup {
         draw_popup(frame, app, popup);
@@ -77,6 +96,63 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
             let block = Block::bordered()
                 .title(" Resolve ")
                 .border_style(Style::new().fg(Color::Yellow));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Switch {
+            entries,
+            selected,
+            path,
+        } => {
+            let typing = !path.is_empty();
+            let mut lines = vec![Line::from(format!("Path: {path}▏")), Line::raw("")];
+            // The rows left under the path line; the entries scroll with the selection.
+            let rows = inner_rows(area).saturating_sub(2);
+            if entries.is_empty() {
+                lines.push(Line::styled(
+                    "No recent working copies.",
+                    Style::new().fg(Color::Gray),
+                ));
+            }
+            lines.extend(
+                entries
+                    .iter()
+                    .enumerate()
+                    .skip(list_offset(*selected, rows))
+                    .take(usize::from(rows))
+                    .map(|(i, entry)| {
+                        let text = format!("  {}", entry.display());
+                        if i == *selected && !typing {
+                            Line::styled(text, selection_style())
+                        } else {
+                            Line::raw(text)
+                        }
+                    }),
+            );
+            let block = Block::bordered()
+                .title(" Switch working copy ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Ignore { folder, pattern } => {
+            let lines = vec![
+                Line::from(format!("Add to the svn:ignore of {folder}:")),
+                Line::raw(""),
+                Line::from(format!("{pattern}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Ignore ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
+        Popup::Rename { from, to } => {
+            let lines = vec![
+                Line::from(format!("From: {from}")),
+                Line::raw(""),
+                Line::from(format!("To:   {to}▏")),
+            ];
+            let block = Block::bordered()
+                .title(" Rename or move ")
+                .border_style(Style::new().fg(Color::Green));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
         Popup::ConfirmRevert { paths } => {
@@ -116,21 +192,25 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Panel::Info => 1,
         Panel::Files => 2,
         Panel::Log => 3,
+        Panel::Commands => 4,
     };
     let filter = match panel {
         Panel::Files => app.files_filter.as_str(),
         Panel::Log => app.log_filter.as_str(),
-        Panel::Info => "",
+        Panel::Info | Panel::Commands => "",
     };
     let typing = app.filtering && app.focus == panel;
     let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
+    let name = if panel == Panel::Files && app.all_files {
+        "Files (all)"
+    } else {
+        panel.title()
+    };
     let title = match (filter.is_empty(), typing) {
-        _ if search.is_some() && !typing => {
-            format!(" [{number}] {} search: {} ", panel.title(), filter)
-        }
-        (_, true) => format!(" [{number}] {} /{filter}▏ ", panel.title()),
-        (false, false) => format!(" [{number}] {} /{filter} ", panel.title()),
-        (true, false) => format!(" [{number}] {} ", panel.title()),
+        _ if search.is_some() && !typing => format!(" [{number}] {name} search: {filter} "),
+        (_, true) => format!(" [{number}] {name} /{filter}▏ "),
+        (false, false) => format!(" [{number}] {name} /{filter} "),
+        (true, false) => format!(" [{number}] {name} "),
     };
     let block = Block::bordered().title(title);
     if app.focus == panel && !app.main_focused {
@@ -170,6 +250,7 @@ fn item_color(item: &Item) -> Color {
         Item::Added => Color::Green,
         Item::Deleted | Item::Missing | Item::Conflicted | Item::Obstructed => Color::Red,
         Item::Unversioned | Item::Other(_) => Color::Gray,
+        Item::Normal => Color::Reset,
     }
 }
 
@@ -261,6 +342,30 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// The command log: svn commands, their errors in red, and the startup lines. Unfocused,
+/// it keeps its newest line in view.
+fn draw_commands(frame: &mut Frame, app: &App, area: Rect) {
+    let lines = app.command_lines();
+    let items: Vec<ListItem> = lines
+        .iter()
+        .map(|line| {
+            if line.starts_with("  !") {
+                ListItem::new(Line::styled(line.clone(), Style::new().fg(Color::Red)))
+            } else {
+                ListItem::new(Line::raw(line.clone()))
+            }
+        })
+        .collect();
+    let focused = app.focus == Panel::Commands && !app.main_focused;
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.command_selected, inner_rows(area)))
+        .with_selected((focused && !lines.is_empty()).then_some(app.command_selected));
+    let list = List::new(items)
+        .block(panel_block(app, Panel::Commands))
+        .highlight_style(selection_style());
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
 fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
     let lines: Vec<Line> = match (app.focus, &app.info) {
         (Panel::Info, Some(info)) => vec![
@@ -333,7 +438,7 @@ pub(crate) mod tests {
         assert!(screen.contains("[3] Log"));
         assert!(screen.contains("^/trunk"));
         assert!(screen.contains("URL:        file:///r/trunk"));
-        assert!(screen.contains("q: quit"));
+        assert!(screen.contains("C: cleanup"));
     }
 
     #[test]
@@ -393,12 +498,36 @@ pub(crate) mod tests {
 
     #[test]
     fn the_layout_splits_left_column_and_main_pane() {
-        let areas = layout(Rect::new(0, 0, 100, 30));
+        let areas = layout(Rect::new(0, 0, 100, 30), true);
         assert_eq!(areas.info, Rect::new(0, 0, 35, 4));
         assert_eq!(areas.files.y, 4);
         assert_eq!(areas.log.bottom(), 29);
-        assert_eq!(areas.main, Rect::new(35, 0, 65, 29));
+        assert_eq!(areas.main, Rect::new(35, 0, 65, 20));
+        assert_eq!(areas.commands, Rect::new(35, 20, 65, 9));
         assert_eq!(areas.status, Rect::new(0, 29, 100, 1));
+        let hidden = layout(Rect::new(0, 0, 100, 30), false);
+        assert_eq!(hidden.main, Rect::new(35, 0, 65, 29));
+        assert_eq!(hidden.commands, Rect::default());
+    }
+
+    #[test]
+    fn the_command_log_shows_commands_errors_and_the_startup_lines() {
+        let mut app = app();
+        app.welcome();
+        let screen = render(&app);
+        assert!(screen.contains("[4] Command log"));
+        assert!(screen.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
+        assert!(screen.contains("Inspired by Jesse Duffield's lazygit"));
+        assert!(screen.contains("State folder: none"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let error_row = (21..28)
+            .find(|&y| buffer[(36, y)].symbol() == " " && buffer[(38, y)].symbol() == "!")
+            .unwrap();
+        assert_eq!(buffer[(38, error_row)].fg, Color::Red);
+        app.show_commands = false;
+        assert!(!render(&app).contains("[4] Command log"));
     }
 
     #[test]
@@ -431,6 +560,63 @@ pub(crate) mod tests {
         app.focus = Panel::Log;
         app.filtering = true;
         assert!(render(&app).contains("Enter: search the server"));
+    }
+
+    #[test]
+    fn every_file_shows_in_the_title_without_a_letter() {
+        let mut app = app();
+        app.all_files = true;
+        app.files = vec![crate::svn::FileStatus {
+            path: "same.txt".into(),
+            item: Item::Normal,
+        }];
+        let screen = render(&app);
+        assert!(screen.contains("[2] Files (all)"));
+        assert!(screen.contains("│    same.txt"));
+    }
+
+    #[test]
+    fn the_switch_popup_keeps_the_path_line_and_the_selection_in_view() {
+        let mut app = app();
+        app.popup = Some(Popup::Switch {
+            entries: (0..20).map(|i| format!("/wc{i:02}").into()).collect(),
+            selected: 15,
+            path: String::new(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Switch working copy"));
+        assert!(screen.contains("Path: ▏"));
+        assert!(screen.contains("/wc15"));
+        assert!(!screen.contains("/wc07"));
+        app.popup = Some(Popup::Switch {
+            entries: Vec::new(),
+            selected: 0,
+            path: "/x".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("No recent working copies."));
+        assert!(screen.contains("Path: /x▏"));
+    }
+
+    #[test]
+    fn the_rename_and_ignore_popups_show_what_is_typed() {
+        let mut app = app();
+        app.popup = Some(Popup::Rename {
+            from: "a.txt".into(),
+            to: "b.txt".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Rename or move"));
+        assert!(screen.contains("From: a.txt"));
+        assert!(screen.contains("To:   b.txt▏"));
+        app.popup = Some(Popup::Ignore {
+            folder: "build".into(),
+            pattern: "*.log".into(),
+        });
+        let screen = render(&app);
+        assert!(screen.contains("Add to the svn:ignore of build:"));
+        assert!(screen.contains("*.log▏"));
+        assert!(screen.contains("Enter: add to svn:ignore"));
     }
 
     #[test]

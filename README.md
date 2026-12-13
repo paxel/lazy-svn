@@ -14,6 +14,8 @@
 
 A terminal UI for Subversion in the style of lazygit. The command is `lazysvn`.
 
+Inspired by Jesse Duffield's [lazygit](https://github.com/jesseduffield/lazygit).
+
 ## Requirements
 
 - The `svn` command-line client on `PATH`. lazysvn runs it and reads its `--xml` output.

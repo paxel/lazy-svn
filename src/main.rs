@@ -9,6 +9,7 @@ use clap::Parser;
 use lazy_svn::app::{App, editor_command};
 use lazy_svn::cache::cache_dir;
 use lazy_svn::external;
+use lazy_svn::recent::state_dir;
 use lazy_svn::svn::Svn;
 use lazy_svn::ui;
 use ratatui::DefaultTerminal;
@@ -19,7 +20,12 @@ use ratatui::crossterm::execute;
 
 /// A lazygit-style terminal UI for Subversion.
 #[derive(Parser)]
-#[command(name = "lazysvn", version, about)]
+#[command(
+    name = "lazysvn",
+    version,
+    about,
+    after_help = "Inspired by Jesse Duffield's lazygit: https://github.com/jesseduffield/lazygit"
+)]
 struct Cli {
     /// The Subversion working copy.
     #[arg(default_value = ".")]
@@ -54,12 +60,16 @@ fn main() -> ExitCode {
     let use_mouse = !cli.no_mouse;
     let mut app = App::new(Svn::new(cli.path).with_program(cli.svn));
     app.cache_dir = cache_dir;
+    app.state_dir = state_dir(std::env::consts::OS, |name| std::env::var(name).ok());
     // Refuse to start outside a working copy, before the screen is taken over.
     if let Err(e) = app.svn.info() {
         eprintln!("lazysvn: {e}");
         return ExitCode::FAILURE;
     }
+    app.remember_working_copy();
     app.reload();
+    // After the first reload, so the startup lines are the newest in the command log.
+    app.welcome();
 
     // ratatui::init installs a panic hook that restores the terminal first.
     let mut terminal = ratatui::init();
@@ -77,7 +87,9 @@ fn main() -> ExitCode {
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App, use_mouse: bool) -> io::Result<()> {
     while !app.quit {
-        app.areas = ui::layout(terminal.draw(|frame| ui::draw(frame, app))?.area);
+        app.follow_journal();
+        let area = terminal.draw(|frame| ui::draw(frame, app))?.area;
+        app.areas = ui::layout(area, app.show_commands);
         // Wake up now and then, so a log page read in the background shows up.
         while !event::poll(Duration::from_millis(100))? {
             if app.tick() {
@@ -167,6 +179,12 @@ mod tests {
                 .unwrap()
                 .no_mouse
         );
+    }
+
+    #[test]
+    fn the_help_credits_lazygit() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Inspired by Jesse Duffield's lazygit"));
     }
 
     #[test]

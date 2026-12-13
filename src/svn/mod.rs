@@ -5,8 +5,12 @@ mod xml;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
-pub use xml::{ChangedPath, FileStatus, Info, Item, LogEntry, parse_info, parse_log, parse_status};
+pub use xml::{
+    ChangedPath, FileStatus, Info, Item, LogEntry, parse_info, parse_log, parse_status,
+    parse_status_all,
+};
 
 /// What went wrong when running `svn`.
 #[derive(Debug)]
@@ -56,16 +60,54 @@ impl SvnError {
     }
 }
 
+/// svn's warning for a property that is not set.
+const NO_PROPERTY: &str = "W200017";
+
 /// svn's error for a path that did not exist in the revision asked for.
 const NO_LOCATION: &str = "E195012";
 
 pub type Result<T> = std::result::Result<T, SvnError>;
+
+/// The svn commands run so far, each followed by the first line of its error when it
+/// failed. Every clone of an [`Svn`] writes to the same journal, threads included.
+#[derive(Debug, Clone, Default)]
+pub struct Journal(Arc<Mutex<Vec<String>>>);
+
+impl Journal {
+    pub fn push(&self, line: impl Into<String>) {
+        if let Ok(mut lines) = self.0.lock() {
+            lines.push(line.into());
+        }
+    }
+
+    /// A copy of every line so far.
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().map(|l| l.len()).unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The first non-empty line of an error message.
+fn first_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+}
 
 /// A Subversion working copy, driven through the `svn` command.
 #[derive(Debug, Clone)]
 pub struct Svn {
     dir: PathBuf,
     program: PathBuf,
+    journal: Journal,
 }
 
 impl Svn {
@@ -74,7 +116,21 @@ impl Svn {
         Svn {
             dir: dir.into(),
             program: PathBuf::from("svn"),
+            journal: Journal::default(),
         }
+    }
+
+    /// The working copy `dir`, driven by the same program and writing the same journal.
+    pub fn at(&self, dir: impl Into<PathBuf>) -> Svn {
+        Svn {
+            dir: dir.into(),
+            program: self.program.clone(),
+            journal: self.journal.clone(),
+        }
+    }
+
+    pub fn journal(&self) -> &Journal {
+        &self.journal
     }
 
     /// Runs `program` instead of `svn` from `PATH`.
@@ -99,6 +155,7 @@ impl Svn {
 
     /// The command `svn <args>` without `--non-interactive`, so svn can ask for a login.
     pub fn interactive(&self, args: &[String]) -> Command {
+        self.journal.push(self.command_line(args));
         let mut command = Command::new(&self.program);
         command.args(args).current_dir(&self.dir);
         command
@@ -113,7 +170,19 @@ impl Svn {
     }
 
     /// Runs `svn --non-interactive <args>` and returns its standard output.
+    /// Every run is written to the journal, and a failure's first line after it.
     pub fn run(&self, args: &[&str]) -> Result<String> {
+        let words: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        self.journal.push(self.command_line(&words));
+        let result = self.run_quietly(args, words);
+        if let Err(e) = &result {
+            self.journal
+                .push(format!("  ! {}", first_line(&e.to_string())));
+        }
+        result
+    }
+
+    fn run_quietly(&self, args: &[&str], words: Vec<String>) -> Result<String> {
         let output = self
             .command(args)
             .output()
@@ -125,14 +194,24 @@ impl Svn {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {
             Err(SvnError::Failed {
-                args: args.iter().map(|a| a.to_string()).collect(),
+                args: words,
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             })
         }
     }
 
+    /// The svn client's version, such as `1.14.5`.
+    pub fn version(&self) -> Result<String> {
+        Ok(self.run(&["--version", "--quiet"])?.trim().to_string())
+    }
+
     pub fn status(&self) -> Result<Vec<FileStatus>> {
         xml::parse_status(&self.run(&["status", "--xml"])?)
+    }
+
+    /// Every path of the working copy, read locally: `svn status -v`.
+    pub fn status_all(&self) -> Result<Vec<FileStatus>> {
+        xml::parse_status_all(&self.run(&["status", "-v", "--xml"])?)
     }
 
     pub fn info(&self) -> Result<Info> {
@@ -189,9 +268,39 @@ impl Svn {
         self.run(&with_paths(&["delete", "--"], paths))
     }
 
+    /// Renames or moves the versioned path `from` to `to`, keeping its history.
+    pub fn rename(&self, from: &str, to: &str) -> Result<String> {
+        self.run(&["move", "--", from, to])
+    }
+
+    /// Adds `pattern` as a line of `folder`'s `svn:ignore`, unless it is there already.
+    pub fn ignore(&self, folder: &str, pattern: &str) -> Result<String> {
+        let current = match self.run(&["propget", "svn:ignore", "--", folder]) {
+            Ok(text) => text,
+            Err(SvnError::Failed { stderr, .. }) if stderr.contains(NO_PROPERTY) => String::new(),
+            Err(e) => return Err(e),
+        };
+        let mut lines: Vec<&str> = current
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.contains(&pattern) {
+            return Ok(String::new());
+        }
+        lines.push(pattern);
+        let value = lines.join("\n");
+        self.run(&["propset", "svn:ignore", &value, "--", folder])
+    }
+
     /// Undoes the local changes of `paths`, including everything below a directory.
     pub fn revert(&self, paths: &[String]) -> Result<String> {
         self.run(&with_paths(&["revert", "--depth", "infinity", "--"], paths))
+    }
+
+    /// Removes stale working-copy locks and finishes interrupted operations.
+    pub fn cleanup(&self) -> Result<String> {
+        self.run(&["cleanup"])
     }
 
     /// Brings the whole working copy up to the newest revision. Conflicts are postponed.
@@ -274,6 +383,30 @@ mod tests {
         );
         assert_eq!(command.get_current_dir(), Some(Path::new("wc")));
         assert_eq!(svn.command_line(&args), "/opt/svn/bin/svn commit -m msg");
+    }
+
+    #[test]
+    fn every_run_and_the_first_line_of_its_error_go_to_the_journal() {
+        let svn = Svn::new(".").with_program("/nonexistent/svn");
+        let clone = svn.at("elsewhere");
+        assert!(svn.journal().is_empty());
+        assert!(clone.info().is_err());
+        assert_eq!(
+            svn.journal().lines(),
+            [
+                "/nonexistent/svn info --xml",
+                "  ! /nonexistent/svn not found; install Subversion's command-line client, or pass its path with --svn",
+            ]
+        );
+        let _ = svn.interactive(&["update".to_string()]);
+        assert_eq!(svn.journal().len(), 3);
+        assert_eq!(clone.dir(), Path::new("elsewhere"));
+    }
+
+    #[test]
+    fn the_first_line_skips_blank_lines() {
+        assert_eq!(first_line("\n  svn: E1: a\nsvn: E2: b"), "svn: E1: a");
+        assert_eq!(first_line(""), "");
     }
 
     #[test]
