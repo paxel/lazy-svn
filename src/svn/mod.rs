@@ -319,6 +319,12 @@ impl Svn {
         self.run(&with_paths(&["commit", "-m", message, "--"], paths))
     }
 
+    /// The changes of `target` from revision `from` to revision `to`.
+    pub fn diff_revisions(&self, from: u64, to: u64, target: &str) -> Result<String> {
+        let range = format!("{from}:{to}");
+        self.run(&["diff", "-r", &range, "--", target])
+    }
+
     /// Each line of `target` with the revision and author that last changed it.
     pub fn blame(&self, target: &str) -> Result<String> {
         self.run(&["blame", "--", target])

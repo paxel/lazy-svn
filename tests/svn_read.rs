@@ -319,3 +319,33 @@ fn b_shows_who_changed_each_line() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn a_marked_base_revision_diffs_against_the_selected_one() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    let f = Fixture::new();
+    f.write("a.txt", "one\n");
+    f.svn(&["add", "-q", "a.txt"]);
+    f.svn(&["commit", "-q", "-m", "Add a"]);
+    f.write("a.txt", "two\n");
+    f.svn(&["commit", "-q", "-m", "Two"]);
+    f.write("a.txt", "three\n");
+    f.svn(&["commit", "-q", "-m", "Three"]);
+    f.svn(&["update", "-q"]);
+    let mut app = lazy_svn::app::App::new(Svn::new(&f.wc));
+    app.reload();
+    while app.log_is_loading() {
+        app.tick();
+    }
+    app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('W')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+    assert_eq!(app.message, None);
+    assert!(app.main.contains(&"-three".to_string()), "{:?}", app.main);
+    assert!(app.main.contains(&"+one".to_string()), "{:?}", app.main);
+}

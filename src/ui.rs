@@ -212,6 +212,9 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         if let Some(open) = &app.log_paths {
             name.push_str(&format!(" r{}", open.revision));
         }
+        if let Some(base) = app.diff_base {
+            name.push_str(&format!(" compared to r{base}"));
+        }
     }
     let title = match (filter.is_empty(), typing) {
         _ if search.is_some() && !typing => format!(" [{number}] {name} search: {filter} "),
@@ -413,7 +416,7 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
             Line::from(format!("Directory:  {}", app.svn.dir().display())),
         ],
         (Panel::Files, _) => app.main.iter().map(|l| diff_line(l)).collect(),
-        (Panel::Log, _) if app.log_paths.is_some() => {
+        (Panel::Log, _) if app.log_paths.is_some() || app.diff_base.is_some() => {
             app.main.iter().map(|l| diff_line(l)).collect()
         }
         _ => app.main.iter().map(|l| Line::raw(l.clone())).collect(),

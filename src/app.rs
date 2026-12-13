@@ -220,6 +220,9 @@ pub struct App {
     log_loading: Option<(LogRead, Receiver<LogPage>)>,
     /// The revision whose changed paths the Log shows instead of the revisions.
     pub log_paths: Option<RevisionPaths>,
+    /// The revision marked as the base: the main pane shows the diff from it to the
+    /// selected revision.
+    pub diff_base: Option<u64>,
     /// The file whose history the Log shows; `None` shows the working copy's.
     pub log_target: Option<LogTarget>,
     /// The working copy's log while a file's history stands in for it.
@@ -273,6 +276,7 @@ impl App {
             saved_log: None,
             log_loading: None,
             log_paths: None,
+            diff_base: None,
             log_target: None,
             saved_history: None,
             cache_dir: None,
@@ -464,6 +468,7 @@ impl App {
         self.log_search = None;
         self.saved_log = None;
         self.log_paths = None;
+        self.diff_base = None;
         self.log_target = None;
         self.saved_history = None;
         self.log_store = self.open_log_store();
@@ -707,7 +712,7 @@ impl App {
         self.main = match self.focus {
             Panel::Files => self.file_view(),
             Panel::Log if self.log_paths.is_some() => self.path_view(),
-            Panel::Log => self.log_view(),
+            Panel::Log => self.compare_view().unwrap_or_else(|| self.log_view()),
             Panel::Commands => self
                 .command_lines()
                 .get(self.command_selected)
@@ -857,6 +862,36 @@ impl App {
         }
         self.show_selected();
         true
+    }
+
+    /// The diff from the marked base revision to the selected one; `None` without a
+    /// base, or on the base itself.
+    fn compare_view(&mut self) -> Option<Vec<String>> {
+        let base = self.diff_base?;
+        let selected = self.selected_log_entry()?.revision;
+        if selected == base {
+            return None;
+        }
+        let url = self.log_url()?;
+        let key = format!("{url} {base}:{selected}");
+        let result = self.svn.diff_revisions(base, selected, &url);
+        Some(self.cached_view(key, result))
+    }
+
+    /// Marks the selected revision as the base to compare others with, or unmarks it.
+    fn mark_base(&mut self) {
+        if self.focus != Panel::Log || self.log_paths.is_some() {
+            return;
+        }
+        let Some(selected) = self.selected_log_entry().map(|e| e.revision) else {
+            return;
+        };
+        self.diff_base = if self.diff_base == Some(selected) {
+            None
+        } else {
+            Some(selected)
+        };
+        self.show_selected();
     }
 
     /// Opens the changed paths of the selected revision in the Log.
@@ -1296,6 +1331,7 @@ impl App {
             KeyCode::Char('i') => self.ask_ignore(),
             KeyCode::Char('L') => self.open_history(),
             KeyCode::Char('b') => self.blame(),
+            KeyCode::Char('W') => self.mark_base(),
             KeyCode::Char('e') => self.edit_selected(),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
@@ -1333,7 +1369,7 @@ impl App {
         if self.focus != Panel::Log {
             return;
         }
-        if self.log_paths.take().is_some() {
+        if self.log_paths.take().is_some() || self.diff_base.take().is_some() {
             self.show_selected();
         } else {
             self.end_history();
@@ -1545,7 +1581,7 @@ impl App {
                 "j/k: select  Enter/l: scroll the diff  L: history  b: blame  Esc: back to the revisions"
             }
             Panel::Log => {
-                "j/k: select  Enter: changed files  l: details  /: filter  R: read the log again  u: update"
+                "j/k: select  Enter: changed files  l: details  /: filter  W: compare  R: read again  u: update"
             }
             Panel::Info => {
                 "Enter: switch working copy  u: update  C: cleanup  Tab/1-4: panel  r: reload  @: command log"
@@ -2741,6 +2777,35 @@ pub(crate) mod tests {
         assert!(app.message.is_some());
         assert!(app.command_lines().iter().any(|l| l == "svn blame -- a"));
         assert!(!app.main_focused);
+    }
+
+    #[test]
+    fn shift_w_marks_a_base_and_other_revisions_diff_against_it() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(5), entry(4), entry(3)]));
+        app.handle_key(key(KeyCode::Char('W')));
+        assert_eq!(app.diff_base, Some(5));
+        assert_eq!(
+            app.main.first().map(String::as_str),
+            Some("r5 | alice | 2026-12-12T13:41:45.991512Z")
+        );
+        app.file_views
+            .insert("file:///nonexistent/trunk 5:3".into(), vec!["-five".into()]);
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.main, ["-five"]);
+        app.handle_key(key(KeyCode::Char('k')));
+        assert!(
+            app.command_lines()
+                .iter()
+                .any(|l| l == "svn diff -r 5:4 -- file:///nonexistent/trunk")
+        );
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.diff_base, None);
+        app.handle_key(key(KeyCode::Char('W')));
+        app.handle_key(key(KeyCode::Char('W')));
+        assert_eq!(app.diff_base, None);
     }
 
     #[test]
