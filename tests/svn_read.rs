@@ -152,3 +152,29 @@ fn log_search_finds_old_revisions_on_the_server() {
         vec![4]
     );
 }
+
+#[test]
+fn switching_working_copies_reads_the_new_one_and_remembers_it() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let first = Fixture::new();
+    let second = Fixture::new();
+    second.write("only-here.txt", "x\n");
+    let state = tempfile::tempdir().unwrap();
+    let mut app = lazy_svn::app::App::new(Svn::new(&first.wc));
+    app.state_dir = Some(state.path().to_path_buf());
+    app.remember_working_copy();
+    app.reload();
+    assert!(app.files.is_empty());
+
+    app.switch_to(second.wc.clone());
+    assert_eq!(app.svn.dir(), second.wc.as_path());
+    assert_eq!(app.files.len(), 1);
+    let lines = app.command_lines();
+    assert!(lines.iter().any(|l| l.starts_with("── switched to ")));
+    let recent = lazy_svn::recent::Recent::new(state.path()).read();
+    assert_eq!(recent.first(), Some(&second.wc.canonicalize().unwrap()));
+    assert_eq!(recent.len(), 2);
+}

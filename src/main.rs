@@ -9,6 +9,7 @@ use clap::Parser;
 use lazy_svn::app::{App, editor_command};
 use lazy_svn::cache::cache_dir;
 use lazy_svn::external;
+use lazy_svn::recent::state_dir;
 use lazy_svn::svn::Svn;
 use lazy_svn::ui;
 use ratatui::DefaultTerminal;
@@ -54,11 +55,13 @@ fn main() -> ExitCode {
     let use_mouse = !cli.no_mouse;
     let mut app = App::new(Svn::new(cli.path).with_program(cli.svn));
     app.cache_dir = cache_dir;
+    app.state_dir = state_dir(std::env::consts::OS, |name| std::env::var(name).ok());
     // Refuse to start outside a working copy, before the screen is taken over.
     if let Err(e) = app.svn.info() {
         eprintln!("lazysvn: {e}");
         return ExitCode::FAILURE;
     }
+    app.remember_working_copy();
     app.reload();
     // After the first reload, so the startup lines are the newest in the command log.
     app.welcome();

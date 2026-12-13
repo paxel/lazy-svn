@@ -10,6 +10,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Position, Rect};
 
 use crate::cache::LogStore;
+use crate::recent::{self, Recent};
 use crate::svn::{FileStatus, Info, Item, LogEntry, Svn, SvnError};
 use crate::ui::Areas;
 
@@ -83,6 +84,12 @@ pub enum Popup {
     ConfirmRevert { paths: Vec<String> },
     /// How to resolve the conflict of one file.
     Resolve { path: String },
+    /// Picks a recent working copy, or takes a typed path, to switch to.
+    Switch {
+        entries: Vec<std::path::PathBuf>,
+        selected: usize,
+        path: String,
+    },
 }
 
 /// A program that needs the terminal for itself; the UI is left while it runs.
@@ -167,6 +174,8 @@ pub struct App {
     log_loading: Option<(LogRead, Receiver<LogPage>)>,
     /// Where the log is kept between starts; `None` keeps nothing.
     pub cache_dir: Option<std::path::PathBuf>,
+    /// Where the recent working copies are kept; `None` keeps nothing.
+    pub state_dir: Option<std::path::PathBuf>,
     /// The stored log of the working copy's repository and path.
     log_store: Option<LogStore>,
     /// The last page was shorter than a full one: there is no older history.
@@ -211,6 +220,7 @@ impl App {
             saved_log: None,
             log_loading: None,
             cache_dir: None,
+            state_dir: None,
             log_store: None,
             log_done: false,
             main: Vec::new(),
@@ -240,6 +250,10 @@ impl App {
             Some(dir) => format!("Cache folder: {}", dir.display()),
             None => "Cache folder: none, the log is not stored".to_string(),
         });
+        journal.push(match &self.state_dir {
+            Some(dir) => format!("State folder: {}", dir.display()),
+            None => "State folder: none, recent working copies are not kept".to_string(),
+        });
         journal.push("The status line shows the keys of the focused panel; @ hides this log.");
         self.follow_journal();
     }
@@ -262,6 +276,109 @@ impl App {
     /// The lines of the command log.
     pub fn command_lines(&self) -> Vec<String> {
         self.svn.journal().lines()
+    }
+
+    /// Puts the working copy first in the list of recent ones.
+    pub fn remember_working_copy(&mut self) {
+        let Some(recent) = self.state_dir.as_deref().map(Recent::new) else {
+            return;
+        };
+        let dir = self.svn.dir();
+        let path = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if let Err(e) = recent.write(&recent::remember(recent.read(), path)) {
+            self.message = Some(format!(
+                "cannot keep the recent working copies in {}: {e}",
+                recent.file().display()
+            ));
+        }
+    }
+
+    /// Opens the switch popup with the recent working copies that still exist; the
+    /// others are dropped from the list.
+    fn open_switch(&mut self) {
+        let mut entries = Vec::new();
+        if let Some(recent) = self.state_dir.as_deref().map(Recent::new) {
+            let all = recent.read();
+            entries = all
+                .iter()
+                .filter(|p| recent::is_working_copy(p))
+                .cloned()
+                .collect();
+            if entries.len() < all.len()
+                && let Err(e) = recent.write(&entries)
+            {
+                self.message = Some(format!(
+                    "cannot keep the recent working copies in {}: {e}",
+                    recent.file().display()
+                ));
+            }
+        }
+        self.popup = Some(Popup::Switch {
+            entries,
+            selected: 0,
+            path: String::new(),
+        });
+    }
+
+    /// Switches lazysvn to the working copy at `path`, which stays as it is when `path`
+    /// is not one.
+    pub fn switch_to(&mut self, path: std::path::PathBuf) {
+        let svn = self.svn.at(&path);
+        if let Err(e) = svn.info() {
+            self.message = Some(e.to_string());
+            return;
+        }
+        svn.journal()
+            .push(format!("── switched to {} ──", path.display()));
+        self.svn = svn;
+        self.marks.clear();
+        self.files_filter.clear();
+        self.log_filter.clear();
+        self.filtering = false;
+        self.file_selected = 0;
+        self.main_focused = false;
+        self.focus = Panel::Files;
+        self.remember_working_copy();
+        self.reload();
+    }
+
+    fn handle_switch_key(
+        &mut self,
+        entries: Vec<std::path::PathBuf>,
+        mut selected: usize,
+        mut path: String,
+        key: KeyEvent,
+    ) {
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let target = if path.trim().is_empty() {
+                    entries.get(selected).cloned()
+                } else {
+                    Some(std::path::PathBuf::from(path.trim()))
+                };
+                match target {
+                    Some(target) => return self.switch_to(target),
+                    None => self.message = Some("Type the path of a working copy.".into()),
+                }
+            }
+            KeyCode::Down => {
+                selected = selected
+                    .saturating_add(1)
+                    .min(entries.len().saturating_sub(1))
+            }
+            KeyCode::Up => selected = selected.saturating_sub(1),
+            KeyCode::Backspace => {
+                path.pop();
+            }
+            KeyCode::Char(c) => path.push(c),
+            _ => {}
+        }
+        self.popup = Some(Popup::Switch {
+            entries,
+            selected,
+            path,
+        });
     }
 
     /// Hides or shows the command log; a hidden log gives the focus back to the files.
@@ -674,6 +791,11 @@ impl App {
                 let result = self.svn.resolve(&path, accept);
                 self.after_change(result);
             }
+            Popup::Switch {
+                entries,
+                selected,
+                path,
+            } => self.handle_switch_key(entries, selected, path, key),
             Popup::ConfirmRevert { paths } => {
                 if key.code == KeyCode::Char('y') {
                     let result = self.svn.revert(&paths);
@@ -835,6 +957,7 @@ impl App {
                     message: String::new(),
                 })
             }
+            KeyCode::Enter if self.focus == Panel::Info => self.open_switch(),
             KeyCode::Enter | KeyCode::Char('l') => self.main_focused = true,
             KeyCode::Char('/') => self.filtering = self.filter_mut().is_some(),
             KeyCode::Esc => self.set_filter(String::new()),
@@ -1022,6 +1145,9 @@ impl App {
                 return "Enter: commit  Alt-Enter: new line  Esc: cancel";
             }
             Some(Popup::ConfirmRevert { .. }) => return "y: revert  any other key: cancel",
+            Some(Popup::Switch { .. }) => {
+                return "Up/Down: select  type a path  Enter: switch  Esc: cancel";
+            }
             Some(Popup::Resolve { .. }) => {
                 return "m: keep mine  t: take theirs  r: mark resolved  e: edit  Esc: cancel";
             }
@@ -1043,7 +1169,9 @@ impl App {
             Panel::Log => {
                 "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
             }
-            Panel::Info => "u: update  Tab/1-4: panel  r: reload  @: command log  q: quit",
+            Panel::Info => {
+                "Enter: switch working copy  u: update  Tab/1-4: panel  r: reload  @: command log  q: quit"
+            }
             Panel::Commands => "j/k: select  g/G: first/last  @: hide  Tab: panels  q: quit",
         }
     }
@@ -1934,6 +2062,74 @@ pub(crate) mod tests {
         assert!(lines.contains(&format!("lazysvn {}", env!("CARGO_PKG_VERSION"))));
         assert!(lines.contains(&"Cache folder: /tmp/c/lazysvn".to_string()));
         assert_eq!(app.command_selected, lines.len() - 1);
+    }
+
+    #[test]
+    fn enter_on_the_working_copy_opens_the_switch_popup_without_gone_entries() {
+        let state = tempfile::tempdir().unwrap();
+        let wc = state.path().join("wc");
+        std::fs::create_dir_all(wc.join(".svn")).unwrap();
+        let gone = state.path().join("gone");
+        let recent = Recent::new(state.path());
+        recent.write(&[gone, wc.clone()]).unwrap();
+        let mut app = app();
+        app.state_dir = Some(state.path().to_path_buf());
+        app.handle_key(key(KeyCode::Char('1')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.main_focused);
+        assert_eq!(
+            app.popup,
+            Some(Popup::Switch {
+                entries: vec![wc.clone()],
+                selected: 0,
+                path: String::new()
+            })
+        );
+        assert_eq!(recent.read(), vec![wc]);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char('q')));
+        app.handle_key(key(KeyCode::Char('x')));
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(!app.quit);
+        assert!(matches!(&app.popup, Some(Popup::Switch { selected: 0, path, .. }) if path == "q"));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.popup, None);
+    }
+
+    #[test]
+    fn switching_to_a_folder_that_is_no_working_copy_keeps_the_current_one() {
+        let mut app = app();
+        app.popup = Some(Popup::Switch {
+            entries: Vec::new(),
+            selected: 0,
+            path: String::new(),
+        });
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            app.message.as_deref(),
+            Some("Type the path of a working copy.")
+        );
+        assert!(app.popup.is_some());
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.popup, None);
+        assert!(app.message.is_some());
+        assert_eq!(app.svn.dir(), std::path::Path::new("/nonexistent"));
+    }
+
+    #[test]
+    fn the_working_copy_is_remembered_in_the_state_folder() {
+        let state = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.remember_working_copy();
+        app.state_dir = Some(state.path().join("lazysvn"));
+        app.remember_working_copy();
+        let recent = Recent::new(&state.path().join("lazysvn"));
+        assert_eq!(
+            recent.read(),
+            vec![std::path::PathBuf::from("/nonexistent")]
+        );
+        assert_eq!(app.message, None);
     }
 
     #[test]

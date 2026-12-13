@@ -98,6 +98,38 @@ fn draw_popup(frame: &mut Frame, app: &App, popup: &Popup) {
                 .border_style(Style::new().fg(Color::Yellow));
             frame.render_widget(Paragraph::new(lines).block(block), area);
         }
+        Popup::Switch {
+            entries,
+            selected,
+            path,
+        } => {
+            let typing = !path.is_empty();
+            let mut lines: Vec<Line> = if entries.is_empty() {
+                vec![Line::styled(
+                    "No recent working copies.",
+                    Style::new().fg(Color::Gray),
+                )]
+            } else {
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| {
+                        let text = format!("  {}", entry.display());
+                        if i == *selected && !typing {
+                            Line::styled(text, selection_style())
+                        } else {
+                            Line::raw(text)
+                        }
+                    })
+                    .collect()
+            };
+            lines.push(Line::raw(""));
+            lines.push(Line::from(format!("Path: {path}▏")));
+            let block = Block::bordered()
+                .title(" Switch working copy ")
+                .border_style(Style::new().fg(Color::Green));
+            frame.render_widget(Paragraph::new(lines).block(block), area);
+        }
         Popup::ConfirmRevert { paths } => {
             let mut lines = vec![
                 Line::from("Throw away the local changes of:"),
