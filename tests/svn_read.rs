@@ -169,8 +169,10 @@ fn switching_working_copies_reads_the_new_one_and_remembers_it() {
     app.reload();
     assert!(app.files.is_empty());
 
+    app.browse.path = "trunk/only-in-the-first".into();
     app.switch_to(second.wc.clone());
     assert_eq!(app.svn.dir(), second.wc.as_path());
+    assert_eq!(app.browse.path, "");
     assert_eq!(app.files.len(), 1);
     let lines = app.command_lines();
     assert!(lines.iter().any(|l| l.starts_with("── switched to ")));

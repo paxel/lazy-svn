@@ -582,6 +582,8 @@ impl App {
         svn.journal()
             .push(format!("── switched to {} ──", path.display()));
         self.svn = svn;
+        // The browser's folder may not exist in the other working copy's repository.
+        self.browse = crate::browse::Browse::default();
         self.marks.clear();
         self.files_filter.clear();
         self.log_filter.clear();
@@ -1360,7 +1362,7 @@ impl App {
             KeyCode::Char('o') => self.ask_checkout(),
             KeyCode::Char('I') => self.ask_import(),
             KeyCode::Char('p') => self.ask_properties(),
-            KeyCode::Char(' ' | 'M' | 'n' | 'd') => {}
+            KeyCode::Char(' ' | 'M' | 'n' | 'd') if !control(key) => {}
             _ => return false,
         }
         true
@@ -3032,6 +3034,17 @@ pub(crate) mod tests {
         assert!(app.browsing);
         app.handle_key(key(KeyCode::Char('[')));
         assert_eq!((app.browsing, app.branch_tab), (false, BranchTab::Tags));
+    }
+
+    #[test]
+    fn ctrl_d_pages_down_in_the_browser() {
+        let mut app = app();
+        app.focus = Panel::Branches;
+        app.browsing = true;
+        app.browse.entries = Ok(crate::browse::entries("a/\nb/\nc/\nd/\ne/\n"));
+        app.areas.branches = Rect::new(0, 0, 30, 8);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.browse.selected, 3);
     }
 
     #[test]
