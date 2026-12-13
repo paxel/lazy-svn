@@ -43,6 +43,8 @@ fn reads_status_info_and_log() {
         older.iter().map(|e| e.revision).collect::<Vec<_>>(),
         vec![1]
     );
+    // Below the path's first revision there is nothing more, and that is no error.
+    assert!(svn.log(&info.url, Some(1), 100).unwrap().is_empty());
 
     assert!(svn.diff("a.txt").unwrap().contains("+b"));
 }
@@ -93,4 +95,60 @@ fn the_log_panel_reads_the_history_in_the_background() {
         vec![2, 1]
     );
     assert!(app.log_done);
+}
+
+#[test]
+fn log_since_reads_only_newer_revisions_and_nothing_at_head() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    for (i, text) in ["a\n", "b\n", "c\n"].iter().enumerate() {
+        f.write("a.txt", text);
+        if i == 0 {
+            f.svn(&["add", "-q", "a.txt"]);
+        }
+        f.svn(&["commit", "-q", "-m", "Change a"]);
+    }
+    let svn = Svn::new(&f.wc);
+    let info = svn.info().unwrap();
+    assert_eq!(info.uuid.len(), 36);
+    let newer = svn.log_since(&info.url, 2).unwrap();
+    assert_eq!(
+        newer.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        vec![4, 3]
+    );
+    assert!(svn.log_since(&info.url, 4).unwrap().is_empty());
+}
+
+#[test]
+fn log_search_finds_old_revisions_on_the_server() {
+    if !svn_available() {
+        eprintln!("svn not installed, skipped");
+        return;
+    }
+    let f = Fixture::new();
+    for (i, message) in ["Add the needle", "Change a", "Change a -again"]
+        .iter()
+        .enumerate()
+    {
+        f.write("a.txt", &format!("{i}\n"));
+        if i == 0 {
+            f.svn(&["add", "-q", "a.txt"]);
+        }
+        f.svn(&["commit", "-q", "-m", message]);
+    }
+    let svn = Svn::new(&f.wc);
+    let url = svn.info().unwrap().url;
+    let found = svn.log_search(&url, "needle").unwrap();
+    assert_eq!(
+        found.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        vec![2]
+    );
+    let again = svn.log_search(&url, "-again").unwrap();
+    assert_eq!(
+        again.iter().map(|e| e.revision).collect::<Vec<_>>(),
+        vec![4]
+    );
 }

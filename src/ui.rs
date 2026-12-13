@@ -6,12 +6,22 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Panel, Popup};
+use crate::app::{App, Panel, Popup, inner_rows, list_offset};
 use crate::svn::Item;
 
-pub fn draw(frame: &mut Frame, app: &App) {
-    let [body, status] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(frame.area());
+/// Where each part of the screen is drawn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Areas {
+    pub info: Rect,
+    pub files: Rect,
+    pub log: Rect,
+    pub main: Rect,
+    pub status: Rect,
+}
+
+/// Splits the screen `area` into the panels, the main pane and the status line.
+pub fn layout(area: Rect) -> Areas {
+    let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let [left, main] =
         Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)]).areas(body);
     let [info, files, log] = Layout::vertical([
@@ -20,12 +30,22 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Constraint::Percentage(50),
     ])
     .areas(left);
+    Areas {
+        info,
+        files,
+        log,
+        main,
+        status,
+    }
+}
 
-    draw_info(frame, app, info);
-    draw_files(frame, app, files);
-    draw_log(frame, app, log);
-    draw_main(frame, app, main);
-    draw_status(frame, app, status);
+pub fn draw(frame: &mut Frame, app: &App) {
+    let areas = layout(frame.area());
+    draw_info(frame, app, areas.info);
+    draw_files(frame, app, areas.files);
+    draw_log(frame, app, areas.log);
+    draw_main(frame, app, areas.main);
+    draw_status(frame, app, areas.status);
     if let Some(popup) = &app.popup {
         draw_popup(frame, app, popup);
     }
@@ -97,12 +117,31 @@ fn panel_block(app: &App, panel: Panel) -> Block<'static> {
         Panel::Files => 2,
         Panel::Log => 3,
     };
-    let block = Block::bordered().title(format!(" [{number}] {} ", panel.title()));
-    if app.focus == panel {
-        block.border_style(Style::new().fg(Color::Green).add_modifier(Modifier::BOLD))
+    let filter = match panel {
+        Panel::Files => app.files_filter.as_str(),
+        Panel::Log => app.log_filter.as_str(),
+        Panel::Info => "",
+    };
+    let typing = app.filtering && app.focus == panel;
+    let search = app.log_search.as_ref().filter(|_| panel == Panel::Log);
+    let title = match (filter.is_empty(), typing) {
+        _ if search.is_some() && !typing => {
+            format!(" [{number}] {} search: {} ", panel.title(), filter)
+        }
+        (_, true) => format!(" [{number}] {} /{filter}▏ ", panel.title()),
+        (false, false) => format!(" [{number}] {} /{filter} ", panel.title()),
+        (true, false) => format!(" [{number}] {} ", panel.title()),
+    };
+    let block = Block::bordered().title(title);
+    if app.focus == panel && !app.main_focused {
+        block.border_style(focused_style())
     } else {
         block
     }
+}
+
+fn focused_style() -> Style {
+    Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
 }
 
 fn draw_info(frame: &mut Frame, app: &App, area: Rect) {
@@ -135,9 +174,10 @@ fn item_color(item: &Item) -> Color {
 }
 
 fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .files
+    let visible = app.visible_files();
+    let items: Vec<ListItem> = visible
         .iter()
+        .filter_map(|&i| app.files.get(i))
         .map(|file| {
             ListItem::new(Line::from(vec![
                 Span::styled(
@@ -156,8 +196,11 @@ fn draw_files(frame: &mut Frame, app: &App, area: Rect) {
             ]))
         })
         .collect();
-    let selected = (!app.files.is_empty()).then_some(app.file_selected);
-    let mut state = ListState::default().with_selected(selected);
+    let selected = (!visible.is_empty()).then_some(app.file_selected);
+    // The same offset the mouse counts rows from.
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.file_selected, inner_rows(area)))
+        .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Files))
         .highlight_style(selection_style());
@@ -184,9 +227,10 @@ fn diff_line(line: &str) -> Line<'static> {
 }
 
 fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
-    let mut items: Vec<ListItem> = app
-        .log
+    let visible = app.visible_log();
+    let mut items: Vec<ListItem> = visible
         .iter()
+        .filter_map(|&i| app.log.get(i))
         .map(|entry| {
             let date = entry.date.get(..10).unwrap_or(&entry.date);
             let subject = entry.message.lines().next().unwrap_or_default();
@@ -207,8 +251,10 @@ fn draw_log(frame: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(Color::Gray),
         )));
     }
-    let selected = (!app.log.is_empty()).then_some(app.log_selected);
-    let mut state = ListState::default().with_selected(selected);
+    let selected = (!visible.is_empty()).then_some(app.log_selected);
+    let mut state = ListState::default()
+        .with_offset(list_offset(app.log_selected, inner_rows(area)))
+        .with_selected(selected);
     let list = List::new(items)
         .block(panel_block(app, Panel::Log))
         .highlight_style(selection_style());
@@ -227,10 +273,15 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
         (Panel::Files, _) => app.main.iter().map(|l| diff_line(l)).collect(),
         _ => app.main.iter().map(|l| Line::raw(l.clone())).collect(),
     };
+    let block = if app.main_focused {
+        Block::bordered().border_style(focused_style())
+    } else {
+        Block::bordered()
+    };
     frame.render_widget(
         Paragraph::new(lines)
             .scroll((app.main_scroll, 0))
-            .block(Block::bordered()),
+            .block(block),
         area,
     );
 }
@@ -272,6 +323,7 @@ pub(crate) mod tests {
             url: "file:///r/trunk".into(),
             relative_url: "^/trunk".into(),
             root: "file:///r".into(),
+            uuid: "1280617a-0d77-4d1c-9834-544e47f3f0e5".into(),
             revision: 7,
         });
         app.focus = Panel::Info;
@@ -321,6 +373,64 @@ pub(crate) mod tests {
         assert_eq!(diff_line("@@ -1 +1 @@").style.fg, Some(Color::Cyan));
         assert_eq!(diff_line("+++ a.txt").style.fg, Some(Color::White));
         assert_eq!(diff_line(" x").style.fg, None);
+    }
+
+    #[test]
+    fn the_focused_main_pane_has_the_green_border() {
+        let mut app = app();
+        let border = |app: &App, x, y| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            terminal.backend().buffer()[(x, y)].fg
+        };
+        assert_eq!(border(&app, 35, 0), Color::Reset);
+        assert_eq!(border(&app, 0, 5), Color::Green);
+        app.main_focused = true;
+        assert_eq!(border(&app, 35, 0), Color::Green);
+        assert_eq!(border(&app, 0, 5), Color::Reset);
+        assert!(render(&app).contains("Esc/h: back to the panel"));
+    }
+
+    #[test]
+    fn the_layout_splits_left_column_and_main_pane() {
+        let areas = layout(Rect::new(0, 0, 100, 30));
+        assert_eq!(areas.info, Rect::new(0, 0, 35, 4));
+        assert_eq!(areas.files.y, 4);
+        assert_eq!(areas.log.bottom(), 29);
+        assert_eq!(areas.main, Rect::new(35, 0, 65, 29));
+        assert_eq!(areas.status, Rect::new(0, 29, 100, 1));
+    }
+
+    #[test]
+    fn the_filter_shows_in_the_title_and_hides_rows() {
+        let mut app = app();
+        app.files = ["a.txt", "b.txt"]
+            .iter()
+            .map(|p| crate::svn::FileStatus {
+                path: p.to_string(),
+                item: Item::Modified,
+            })
+            .collect();
+        app.files_filter = "b".into();
+        let screen = render(&app);
+        assert!(screen.contains("[2] Files /b "));
+        assert!(screen.contains("b.txt"));
+        assert!(!screen.contains("a.txt"));
+        app.filtering = true;
+        let screen = render(&app);
+        assert!(screen.contains("[2] Files /b▏"));
+        assert!(screen.contains("Enter: keep the filter  Esc: clear"));
+    }
+
+    #[test]
+    fn a_server_search_shows_in_the_log_title() {
+        let mut app = app();
+        app.log_filter = "needle".into();
+        app.log_search = Some("needle".into());
+        assert!(render(&app).contains("[3] Log search: needle "));
+        app.focus = Panel::Log;
+        app.filtering = true;
+        assert!(render(&app).contains("Enter: search the server"));
     }
 
     #[test]

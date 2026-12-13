@@ -1,17 +1,40 @@
 //! The state of the terminal UI and what each key does to it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 
+use crate::cache::LogStore;
 use crate::svn::{FileStatus, Info, Item, LogEntry, Svn, SvnError};
+use crate::ui::Areas;
 
 /// How many log entries one `svn log` call reads.
 pub const LOG_PAGE: u32 = 100;
 
 type LogPage = Result<Vec<LogEntry>, SvnError>;
+
+/// Which part of the log a background read asks the server for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogRead {
+    /// The next page below the oldest revision shown.
+    Older,
+    /// Every revision newer than the newest stored one, `since`.
+    Newer { since: u64 },
+    /// Every revision the server finds for the text of `log_search`.
+    Search,
+}
+
+/// The log as it was before a server search replaced it.
+struct SavedLog {
+    log: Vec<LogEntry>,
+    selected: usize,
+    done: bool,
+}
 
 /// The panels of the left column, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +105,37 @@ pub fn editor_command(editor: Option<String>, visual: Option<String>) -> Vec<Str
     }
 }
 
+/// Whether a revision's message, author or number (`r123`) contains `needle`,
+/// which is lower case.
+fn entry_matches(entry: &LogEntry, needle: &str) -> bool {
+    entry.message.to_lowercase().contains(needle)
+        || entry.author.to_lowercase().contains(needle)
+        || format!("r{}", entry.revision).contains(needle)
+}
+
+/// The first row a list of `rows` visible rows shows when row `selected` is selected:
+/// the list scrolls only as far as needed to keep the selection at its bottom.
+pub fn list_offset(selected: usize, rows: u16) -> usize {
+    selected.saturating_add(1).saturating_sub(usize::from(rows))
+}
+
+/// The rows inside a bordered area.
+pub fn inner_rows(area: Rect) -> u16 {
+    area.height.saturating_sub(2)
+}
+
+/// How many lines one wheel step scrolls the main pane.
+const WHEEL_LINES: usize = 3;
+
+fn control(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// Half the rows inside a bordered area of `height`, at least one.
+fn half_page(height: u16) -> usize {
+    (usize::from(height.saturating_sub(2)) / 2).max(1)
+}
+
 pub struct App {
     pub svn: Svn,
     pub focus: Panel,
@@ -95,13 +149,33 @@ pub struct App {
     pub external: Option<External>,
     pub log: Vec<LogEntry>,
     pub log_selected: usize,
-    /// The page of log entries being read in the background.
-    log_loading: Option<Receiver<LogPage>>,
+    /// Text the Files list is filtered by, ignoring case; empty shows every file.
+    pub files_filter: String,
+    /// Text the Log is filtered by: message, author or revision, ignoring case.
+    pub log_filter: String,
+    /// The focused list's filter is being typed: every key goes to it.
+    pub filtering: bool,
+    /// The text the server searched the whole log for; the Log shows its results.
+    pub log_search: Option<String>,
+    /// The log the search results stand in for, shown again when the search ends.
+    saved_log: Option<SavedLog>,
+    /// The part of the log being read in the background.
+    log_loading: Option<(LogRead, Receiver<LogPage>)>,
+    /// Where the log is kept between starts; `None` keeps nothing.
+    pub cache_dir: Option<std::path::PathBuf>,
+    /// The stored log of the working copy's repository and path.
+    log_store: Option<LogStore>,
     /// The last page was shorter than a full one: there is no older history.
     pub log_done: bool,
     /// What the main pane shows for the selection: a diff, or a revision's details.
     pub main: Vec<String>,
+    /// What the main pane showed for each file, kept until a reload or a change.
+    file_views: HashMap<String, Vec<String>>,
     pub main_scroll: u16,
+    /// The main pane has the keys: `j`/`k` scroll it, Esc or `h` go back to the panel.
+    pub main_focused: bool,
+    /// Where the panels were drawn last, for half pages and the mouse.
+    pub areas: Areas,
     /// The last error, shown in the status line until the next key.
     pub message: Option<String>,
     pub quit: bool,
@@ -120,10 +194,20 @@ impl App {
             external: None,
             log: Vec::new(),
             log_selected: 0,
+            files_filter: String::new(),
+            log_filter: String::new(),
+            filtering: false,
+            log_search: None,
+            saved_log: None,
             log_loading: None,
+            cache_dir: None,
+            log_store: None,
             log_done: false,
             main: Vec::new(),
+            file_views: HashMap::new(),
             main_scroll: 0,
+            main_focused: false,
+            areas: Areas::default(),
             message: None,
             quit: false,
         }
@@ -131,6 +215,7 @@ impl App {
 
     /// Reads the working copy again.
     pub fn reload(&mut self) {
+        self.file_views.clear();
         match self.svn.info() {
             Ok(info) => self.info = Some(info),
             Err(e) => self.message = Some(e.to_string()),
@@ -139,15 +224,57 @@ impl App {
             Ok(files) => self.files = files,
             Err(e) => self.message = Some(e.to_string()),
         }
-        self.file_selected = self.file_selected.min(self.files.len().saturating_sub(1));
+        let shown = self.visible_files().len();
+        self.file_selected = self.file_selected.min(shown.saturating_sub(1));
         let files = &self.files;
         self.marks.retain(|m| files.iter().any(|f| &f.path == m));
         self.log.clear();
         self.log_selected = 0;
         self.log_done = false;
         self.log_loading = None;
-        self.load_log_page();
+        self.log_search = None;
+        self.saved_log = None;
+        self.log_store = self.open_log_store();
+        self.load_stored_log();
         self.show_selected();
+    }
+
+    fn open_log_store(&self) -> Option<LogStore> {
+        let dir = self.cache_dir.as_ref()?;
+        let info = self.info.as_ref()?;
+        LogStore::open(dir, &info.uuid, &info.relative_url)
+    }
+
+    /// Shows the stored log and asks the server only for newer revisions; without a
+    /// stored log, reads the first page.
+    fn load_stored_log(&mut self) {
+        let stored = match self.log_store.as_ref().map(LogStore::read) {
+            Some(Ok(entries)) => entries,
+            Some(Err(e)) => {
+                self.message = Some(format!("cannot read the stored log: {e}"));
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        match stored.first().map(|e| e.revision) {
+            Some(since) => {
+                self.log = stored;
+                self.read_log(LogRead::Newer { since });
+            }
+            None => self.load_log_page(),
+        }
+    }
+
+    /// Adds revisions read from the server to the stored log.
+    fn store_log(&mut self, entries: &[LogEntry]) {
+        if let Some(store) = &self.log_store
+            && let Err(e) = store.append(entries)
+        {
+            self.message = Some(format!(
+                "cannot store the log in {}: {e}",
+                store.file().display()
+            ));
+        }
     }
 
     pub fn log_is_loading(&self) -> bool {
@@ -159,25 +286,35 @@ impl App {
         if self.log_done || self.log_loading.is_some() {
             return;
         }
+        self.read_log(LogRead::Older);
+    }
+
+    fn read_log(&mut self, read: LogRead) {
         let Some(url) = self.info.as_ref().map(|i| i.url.clone()) else {
             return;
         };
         let below = self.log.last().map(|e| e.revision);
+        let search = self.log_search.clone().unwrap_or_default();
         let svn = self.svn.clone();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            let page = svn.log(&url, below, LOG_PAGE);
+            let page = match read {
+                LogRead::Older => svn.log(&url, below, LOG_PAGE),
+                LogRead::Newer { since } => svn.log_since(&url, since),
+                LogRead::Search => svn.log_search(&url, &search),
+            };
             // The receiver is gone when a reload started over; then the page is not needed.
             let _ = sender.send(page);
         });
-        self.log_loading = Some(receiver);
+        self.log_loading = Some((read, receiver));
     }
 
     /// Takes a finished log page, if any. Returns whether the screen changed.
     pub fn tick(&mut self) -> bool {
-        let Some(receiver) = &self.log_loading else {
+        let Some((read, receiver)) = &self.log_loading else {
             return false;
         };
+        let read = *read;
         let page = match receiver.try_recv() {
             Ok(page) => page,
             Err(TryRecvError::Empty) => return false,
@@ -186,17 +323,34 @@ impl App {
             }
         };
         self.log_loading = None;
-        self.add_log_page(page);
+        self.add_log_result(read, page);
         true
     }
 
-    fn add_log_page(&mut self, page: LogPage) {
-        match page {
-            Ok(entries) => {
+    fn add_log_result(&mut self, read: LogRead, page: LogPage) {
+        let kept = self.selected_log_entry().map(|e| e.revision);
+        match (read, page) {
+            (LogRead::Older, Ok(entries)) => {
                 self.log_done = entries.len() < LOG_PAGE as usize;
+                self.store_log(&entries);
                 self.log.extend(entries);
             }
-            Err(e) if e.is_auth() => {
+            (LogRead::Search, Ok(entries)) => self.log = entries,
+            (LogRead::Newer { .. }, Ok(mut entries)) => {
+                self.store_log(&entries);
+                entries.append(&mut self.log);
+                self.log = entries;
+                // Keep the revision the user is looking at selected.
+                let log = &self.log;
+                if let Some(position) = self
+                    .visible_log()
+                    .iter()
+                    .position(|&i| log.get(i).map(|e| e.revision) == kept)
+                {
+                    self.log_selected = position;
+                }
+            }
+            (_, Err(e)) if e.is_auth() => {
                 // Let svn ask for the login once; the reload after it reads the log again.
                 self.log_done = true;
                 if let Some(info) = &self.info {
@@ -205,8 +359,10 @@ impl App {
                     });
                 }
             }
-            Err(e) => {
-                self.log_done = true;
+            (read, Err(e)) => {
+                if !matches!(read, LogRead::Newer { .. }) {
+                    self.log_done = true;
+                }
                 self.message = Some(e.to_string());
             }
         }
@@ -215,8 +371,22 @@ impl App {
         }
     }
 
+    /// The positions in `log` of the revisions the Log filter lets through.
+    pub fn visible_log(&self) -> Vec<usize> {
+        if self.log_search.is_some() {
+            return (0..self.log.len()).collect();
+        }
+        let needle = self.log_filter.to_lowercase();
+        (0..self.log.len())
+            .filter(|&i| self.log.get(i).is_some_and(|e| entry_matches(e, &needle)))
+            .collect()
+    }
+
     pub fn selected_log_entry(&self) -> Option<&LogEntry> {
-        self.log.get(self.log_selected)
+        let visible = self.visible_log();
+        visible
+            .get(self.log_selected)
+            .and_then(|&i| self.log.get(i))
     }
 
     fn log_view(&self) -> Vec<String> {
@@ -239,8 +409,23 @@ impl App {
         lines
     }
 
+    /// The positions in `files` of the files the Files filter lets through.
+    pub fn visible_files(&self) -> Vec<usize> {
+        let needle = self.files_filter.to_lowercase();
+        (0..self.files.len())
+            .filter(|&i| {
+                self.files
+                    .get(i)
+                    .is_some_and(|f| f.path.to_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
     pub fn selected_file(&self) -> Option<&FileStatus> {
-        self.files.get(self.file_selected)
+        let visible = self.visible_files();
+        visible
+            .get(self.file_selected)
+            .and_then(|&i| self.files.get(i))
     }
 
     /// Fills the main pane for the focused panel's selection.
@@ -257,6 +442,9 @@ impl App {
         let Some(file) = self.selected_file().cloned() else {
             return vec!["No changes.".to_string()];
         };
+        if let Some(view) = self.file_views.get(&file.path) {
+            return view.clone();
+        }
         let text = match file.item {
             Item::Unversioned => {
                 let path = self.svn.dir().join(&file.path);
@@ -271,7 +459,11 @@ impl App {
             _ => self.svn.diff(&file.path).map_err(|e| e.to_string()),
         };
         match text {
-            Ok(text) => text.lines().map(str::to_string).collect(),
+            Ok(text) => {
+                let view: Vec<String> = text.lines().map(str::to_string).collect();
+                self.file_views.insert(file.path, view.clone());
+                view
+            }
             Err(e) => {
                 self.message = Some(e);
                 Vec::new()
@@ -279,29 +471,81 @@ impl App {
         }
     }
 
-    fn move_selection(&mut self, down: bool) {
-        let (selected, len) = match self.focus {
-            Panel::Files => (&mut self.file_selected, self.files.len()),
-            Panel::Log => (&mut self.log_selected, self.log.len()),
-            Panel::Info => return,
+    /// The selected row of the focused list and its number of rows.
+    fn selection(&self) -> Option<(usize, usize)> {
+        match self.focus {
+            Panel::Files => Some((self.file_selected, self.visible_files().len())),
+            Panel::Log => Some((self.log_selected, self.visible_log().len())),
+            Panel::Info => None,
+        }
+    }
+
+    /// Selects row `index` of the focused list, or its last row when there are fewer.
+    /// Reaching the end of the log reads the next page.
+    fn select(&mut self, index: usize) {
+        let Some((_, len)) = self.selection() else {
+            return;
         };
         if len == 0 {
             return;
         }
         let last = len.saturating_sub(1);
-        *selected = if down {
-            selected.saturating_add(1).min(last)
-        } else {
-            selected.saturating_sub(1)
-        };
-        if self.focus == Panel::Log && self.log_selected == last {
-            self.load_log_page();
+        let index = index.min(last);
+        match self.focus {
+            Panel::Files => self.file_selected = index,
+            Panel::Log => {
+                self.log_selected = index;
+                if index == last {
+                    self.load_log_page();
+                }
+            }
+            Panel::Info => {}
         }
         self.show_selected();
     }
 
+    fn move_selection(&mut self, down: bool) {
+        self.move_by(1, down);
+    }
+
+    fn move_by(&mut self, rows: usize, down: bool) {
+        if let Some((selected, _)) = self.selection() {
+            self.select(if down {
+                selected.saturating_add(rows)
+            } else {
+                selected.saturating_sub(rows)
+            });
+        }
+    }
+
+    /// Half the rows the focused list shows, at least one.
+    fn half_list(&self) -> usize {
+        let area = match self.focus {
+            Panel::Files => self.areas.files,
+            Panel::Log => self.areas.log,
+            Panel::Info => self.areas.info,
+        };
+        half_page(area.height)
+    }
+
+    /// The main pane's last useful scroll position: its last line at the bottom.
+    fn main_end(&self) -> u16 {
+        let shown = usize::from(self.areas.main.height.saturating_sub(2));
+        u16::try_from(self.main.len().saturating_sub(shown)).unwrap_or(u16::MAX)
+    }
+
+    fn scroll_main_by(&mut self, lines: usize, down: bool) {
+        let lines = u16::try_from(lines).unwrap_or(u16::MAX);
+        self.main_scroll = if down {
+            self.main_scroll.saturating_add(lines)
+        } else {
+            self.main_scroll.saturating_sub(lines)
+        };
+    }
+
     fn focus(&mut self, panel: Panel) {
         self.focus = panel;
+        self.main_focused = false;
         self.show_selected();
     }
 
@@ -455,6 +699,28 @@ impl App {
         }
     }
 
+    /// Drops the stored log and reads the log from the server again, for revisions
+    /// whose message or author was changed on the server after they were stored.
+    fn read_log_again(&mut self) {
+        self.end_search();
+        self.log_filter.clear();
+        if let Some(store) = &self.log_store
+            && let Err(e) = store.clear()
+        {
+            self.message = Some(format!(
+                "cannot delete the stored log {}: {e}",
+                store.file().display()
+            ));
+            return;
+        }
+        self.log.clear();
+        self.log_selected = 0;
+        self.log_done = false;
+        self.log_loading = None;
+        self.load_log_page();
+        self.show_selected();
+    }
+
     fn update(&mut self) {
         let result = self.svn.update();
         self.after_change(result);
@@ -466,31 +732,214 @@ impl App {
             self.handle_popup_key(popup, key);
             return;
         }
+        if self.filtering {
+            self.handle_filter_key(key);
+            return;
+        }
+        if self.main_focused && self.handle_main_key(key) {
+            return;
+        }
         match key.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+            KeyCode::Char('c') if control(key) => self.quit = true,
             KeyCode::Tab => self.focus(self.focus.next()),
             KeyCode::BackTab => self.focus(self.focus.previous()),
             KeyCode::Char('1') => self.focus(Panel::Info),
             KeyCode::Char('2') => self.focus(Panel::Files),
             KeyCode::Char('3') => self.focus(Panel::Log),
             KeyCode::Char('r') => self.reload(),
+            KeyCode::Char('d') if control(key) => self.move_by(self.half_list(), true),
+            KeyCode::Char('u') if control(key) => self.move_by(self.half_list(), false),
+            KeyCode::Char('g') | KeyCode::Home => self.select(0),
+            KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Char(' ') => self.toggle_mark(),
             KeyCode::Char('a') => self.on_targets(Svn::add),
             KeyCode::Char('d') => self.on_targets(Svn::delete),
             KeyCode::Char('x') => self.ask_revert(),
             KeyCode::Char('u') => self.update(),
+            KeyCode::Char('R') if self.focus == Panel::Log => self.read_log_again(),
             KeyCode::Char('R') => self.ask_resolve(),
             KeyCode::Char('c') => {
                 self.popup = Some(Popup::Commit {
                     message: String::new(),
                 })
             }
+            KeyCode::Enter | KeyCode::Char('l') => self.main_focused = true,
+            KeyCode::Char('/') => self.filtering = self.filter_mut().is_some(),
+            KeyCode::Esc => self.set_filter(String::new()),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(true),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(false),
             KeyCode::PageDown => self.main_scroll = self.main_scroll.saturating_add(10),
             KeyCode::PageUp => self.main_scroll = self.main_scroll.saturating_sub(10),
             _ => {}
+        }
+    }
+
+    /// The filter of the focused list; the working copy panel has none.
+    fn filter_mut(&mut self) -> Option<&mut String> {
+        match self.focus {
+            Panel::Files => Some(&mut self.files_filter),
+            Panel::Log => Some(&mut self.log_filter),
+            Panel::Info => None,
+        }
+    }
+
+    /// Filters the focused list by `text` and selects its first row.
+    fn set_filter(&mut self, text: String) {
+        let Some(filter) = self.filter_mut() else {
+            return;
+        };
+        if *filter == text {
+            return;
+        }
+        let cleared = text.is_empty();
+        *filter = text;
+        // Clearing the filter after a search goes back to where the log was.
+        let back = self.focus == Panel::Log && self.end_search() && cleared;
+        match self.focus {
+            Panel::Files => self.file_selected = 0,
+            Panel::Log if back => {}
+            Panel::Log => self.log_selected = 0,
+            Panel::Info => {}
+        }
+        self.show_selected();
+    }
+
+    fn handle_filter_key(&mut self, key: KeyEvent) {
+        // The arrows pick a row of the filtered list without leaving the filter.
+        match key.code {
+            KeyCode::Down => return self.move_selection(true),
+            KeyCode::Up => return self.move_selection(false),
+            _ => {}
+        }
+        let mut text = self.filter_mut().cloned().unwrap_or_default();
+        match key.code {
+            KeyCode::Esc => {
+                self.filtering = false;
+                text.clear();
+            }
+            KeyCode::Enter => {
+                self.filtering = false;
+                if self.focus == Panel::Log && !text.trim().is_empty() {
+                    self.set_filter(text.clone());
+                    self.search_log(text);
+                    return;
+                }
+            }
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c) => text.push(c),
+            _ => {}
+        }
+        self.set_filter(text);
+    }
+
+    /// Asks the server for every revision matching `text`; the results replace the
+    /// Log until the filter changes.
+    fn search_log(&mut self, text: String) {
+        self.end_search();
+        self.saved_log = Some(SavedLog {
+            log: std::mem::take(&mut self.log),
+            selected: self.log_selected,
+            done: self.log_done,
+        });
+        self.log_search = Some(text);
+        self.log_selected = 0;
+        // The results come in one piece: there is no next page.
+        self.log_done = true;
+        self.read_log(LogRead::Search);
+        self.show_selected();
+    }
+
+    /// Shows the log again that a search replaced. Returns whether a search ended.
+    fn end_search(&mut self) -> bool {
+        if self.log_search.take().is_none() {
+            return false;
+        }
+        if matches!(self.log_loading, Some((LogRead::Search, _))) {
+            self.log_loading = None;
+        }
+        if let Some(saved) = self.saved_log.take() {
+            self.log = saved.log;
+            self.log_selected = saved.selected;
+            self.log_done = saved.done;
+        }
+        true
+    }
+
+    /// The keys of the focused main pane. Returns whether the key was one of them.
+    fn handle_main_key(&mut self, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('h') => self.main_focused = false,
+            KeyCode::Char('j') | KeyCode::Down => self.scroll_main_by(1, true),
+            KeyCode::Char('k') | KeyCode::Up => self.scroll_main_by(1, false),
+            KeyCode::Char('g') | KeyCode::Home => self.main_scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => self.main_scroll = self.main_end(),
+            KeyCode::Char('d') if control(key) => {
+                self.scroll_main_by(half_page(self.areas.main.height), true)
+            }
+            KeyCode::Char('u') if control(key) => {
+                self.scroll_main_by(half_page(self.areas.main.height), false)
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A click focuses the panel under the pointer and selects the row clicked; the
+    /// wheel moves the list under the pointer or scrolls the main pane.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.popup.is_some() || self.filtering {
+            return;
+        }
+        let at = Position::new(mouse.column, mouse.row);
+        let areas = self.areas;
+        let panel = [
+            (Panel::Info, areas.info),
+            (Panel::Files, areas.files),
+            (Panel::Log, areas.log),
+        ]
+        .into_iter()
+        .find(|(_, area)| area.contains(at));
+        let on_main = areas.main.contains(at);
+        match (mouse.kind, panel) {
+            (MouseEventKind::Down(MouseButton::Left), Some((panel, area))) => {
+                self.message = None;
+                if self.focus != panel || self.main_focused {
+                    self.focus(panel);
+                }
+                self.click_row(area, at.y);
+            }
+            (MouseEventKind::Down(MouseButton::Left), None) if on_main => {
+                self.message = None;
+                self.main_focused = true;
+            }
+            (MouseEventKind::ScrollDown | MouseEventKind::ScrollUp, Some((panel, _))) => {
+                if self.focus != panel || self.main_focused {
+                    self.focus(panel);
+                }
+                self.move_selection(mouse.kind == MouseEventKind::ScrollDown);
+            }
+            (MouseEventKind::ScrollDown, None) if on_main => self.scroll_main_by(WHEEL_LINES, true),
+            (MouseEventKind::ScrollUp, None) if on_main => self.scroll_main_by(WHEEL_LINES, false),
+            _ => {}
+        }
+    }
+
+    /// Selects the row of the focused list drawn at screen row `y` of `area`.
+    fn click_row(&mut self, area: Rect, y: u16) {
+        let Some((selected, len)) = self.selection() else {
+            return;
+        };
+        let top = area.y.saturating_add(1);
+        if y < top || y >= top.saturating_add(inner_rows(area)) {
+            return;
+        }
+        let row = list_offset(selected, inner_rows(area))
+            .saturating_add(usize::from(y.saturating_sub(top)));
+        if row < len {
+            self.select(row);
         }
     }
 
@@ -506,12 +955,21 @@ impl App {
             }
             None => {}
         }
+        if self.filtering && self.focus == Panel::Log {
+            return "type to filter  Up/Down: select  Enter: search the server  Esc: clear";
+        }
+        if self.filtering {
+            return "type to filter  Up/Down: select  Enter: keep the filter  Esc: clear";
+        }
+        if self.main_focused {
+            return "j/k: scroll  PgUp/PgDn: page  Esc/h: back to the panel  q: quit";
+        }
         match self.focus {
             Panel::Files => {
-                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  u: update  q: quit"
+                "Space: mark  c: commit  a: add  d: delete  x: revert  R: resolve  /: filter  q: quit"
             }
             Panel::Log => {
-                "j/k: select  PgUp/PgDn: scroll  u: update  Tab/1-3: panel  r: reload  q: quit"
+                "j/k: select  Enter: details  /: filter  R: read the log again  u: update  q: quit"
             }
             Panel::Info => "u: update  Tab/1-3: panel  r: reload  q: quit",
         }
@@ -525,6 +983,12 @@ pub(crate) mod tests {
 
     pub(crate) fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    impl App {
+        fn add_log_page(&mut self, page: LogPage) {
+            self.add_log_result(LogRead::Older, page);
+        }
     }
 
     pub(crate) fn app() -> App {
@@ -776,6 +1240,7 @@ pub(crate) mod tests {
             url: "https://svn.example/trunk".into(),
             relative_url: "^/trunk".into(),
             root: "https://svn.example".into(),
+            uuid: "1280617a-0d77-4d1c-9834-544e47f3f0e5".into(),
             revision: 1,
         });
         app.add_log_page(Err(auth_error(&["log"])));
@@ -786,6 +1251,542 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(app.message, None);
+    }
+
+    #[test]
+    fn enter_focuses_the_main_pane_and_esc_goes_back() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.main_focused);
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.main_scroll, 2);
+        assert_eq!(app.file_selected, 0);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.main_focused);
+        app.handle_key(key(KeyCode::Char('l')));
+        assert!(app.main_focused);
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(!app.main_focused);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(app.file_selected, 1);
+    }
+
+    #[test]
+    fn switching_panels_leaves_the_main_pane() {
+        let mut app = app();
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Tab));
+        assert!(!app.main_focused);
+        assert_eq!(app.focus, Panel::Log);
+    }
+
+    fn many_files(app: &mut App, count: usize) {
+        app.files = (0..count)
+            .map(|i| FileStatus {
+                path: format!("f{i}"),
+                item: Item::Unversioned,
+            })
+            .collect();
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn g_and_shift_g_jump_to_the_ends_of_a_list() {
+        let mut app = app();
+        many_files(&mut app, 30);
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.file_selected, 29);
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.file_selected, 0);
+        app.handle_key(key(KeyCode::End));
+        assert_eq!(app.file_selected, 29);
+        app.handle_key(key(KeyCode::Home));
+        assert_eq!(app.file_selected, 0);
+    }
+
+    #[test]
+    fn ctrl_d_and_ctrl_u_move_half_the_list() {
+        let mut app = app();
+        many_files(&mut app, 30);
+        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
+        // The Files panel is 13 rows high: 11 inside the border, half of it 5.
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.file_selected, 5);
+        app.handle_key(ctrl('d'));
+        app.handle_key(ctrl('u'));
+        assert_eq!(app.file_selected, 5);
+        assert!(app.marks.is_empty());
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn half_a_page_is_at_least_one_row() {
+        let mut app = app();
+        many_files(&mut app, 3);
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.file_selected, 1);
+    }
+
+    #[test]
+    fn the_focused_main_pane_jumps_too() {
+        let mut app = app();
+        app.areas = crate::ui::layout(ratatui::layout::Rect::new(0, 0, 100, 30));
+        app.main = (0..100).map(|i| i.to_string()).collect();
+        app.main_focused = true;
+        app.handle_key(key(KeyCode::Char('G')));
+        // 29 rows high, 27 inside the border: the last line is at the bottom.
+        assert_eq!(app.main_scroll, 73);
+        app.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(app.main_scroll, 0);
+        app.handle_key(ctrl('d'));
+        assert_eq!(app.main_scroll, 13);
+        app.handle_key(ctrl('u'));
+        assert_eq!(app.main_scroll, 0);
+        app.handle_key(key(KeyCode::End));
+        app.handle_key(key(KeyCode::Home));
+        assert_eq!(app.main_scroll, 0);
+    }
+
+    #[test]
+    fn shift_g_in_the_log_reads_the_next_page() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.info = Some(Info {
+            url: "file:///nonexistent".into(),
+            relative_url: "^/".into(),
+            root: "file:///nonexistent".into(),
+            uuid: "1280617a-0d77-4d1c-9834-544e47f3f0e5".into(),
+            revision: 1,
+        });
+        app.add_log_page(Ok((1..=LOG_PAGE as u64).rev().map(entry).collect()));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.log_selected, LOG_PAGE as usize - 1);
+        assert!(app.log_is_loading());
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
+    fn slash_filters_the_files_by_path_ignoring_case() {
+        let mut app = app();
+        app.files = ["src/Main.rs", "README.md", "src/lib.rs"]
+            .iter()
+            .map(|p| FileStatus {
+                path: p.to_string(),
+                item: Item::Modified,
+            })
+            .collect();
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(app.filtering);
+        type_text(&mut app, "SRC/jq");
+        app.handle_key(key(KeyCode::Backspace));
+        app.handle_key(key(KeyCode::Backspace));
+        assert_eq!(app.files_filter, "SRC/");
+        assert!(!app.quit);
+        assert_eq!(app.visible_files(), vec![0, 2]);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.filtering);
+        app.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(
+            app.selected_file().map(|f| f.path.as_str()),
+            Some("src/lib.rs")
+        );
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(app.targets(), vec!["src/lib.rs".to_string()]);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.files_filter, "");
+        assert_eq!(app.visible_files().len(), 3);
+        assert_eq!(app.file_selected, 0);
+    }
+
+    #[test]
+    fn the_arrows_select_while_the_filter_is_typed() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(12), entry(11), entry(2)]));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "r1");
+        app.handle_key(key(KeyCode::Down));
+        assert!(app.filtering);
+        assert_eq!(app.log_filter, "r1");
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(11));
+        app.handle_key(key(KeyCode::Up));
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(12));
+    }
+
+    #[test]
+    fn esc_while_typing_clears_the_filter() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "b");
+        assert_eq!(app.visible_files(), vec![1]);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.filtering);
+        assert_eq!(app.visible_files().len(), 3);
+    }
+
+    #[test]
+    fn the_log_filter_matches_message_author_and_revision() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        let mut bob = entry(12);
+        bob.author = "Bob".into();
+        bob.message = "Fix the parser".into();
+        app.add_log_page(Ok(vec![entry(30), bob, entry(7)]));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "bob");
+        assert_eq!(app.visible_log(), vec![1]);
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(12));
+        assert_eq!(
+            app.main.first().map(String::as_str),
+            Some("r12 | Bob | 2026-12-12T13:41:45.991512Z")
+        );
+        app.set_filter("PARSER".into());
+        assert_eq!(app.visible_log(), vec![1]);
+        app.set_filter("r7".into());
+        assert_eq!(app.visible_log(), vec![2]);
+        app.set_filter("change".into());
+        assert_eq!(app.visible_log(), vec![0, 2]);
+    }
+
+    #[test]
+    fn esc_in_the_main_pane_goes_back_before_clearing_the_filter() {
+        let mut app = app();
+        files(&mut app);
+        app.files_filter = "a".into();
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!app.main_focused);
+        assert_eq!(app.files_filter, "a");
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.files_filter, "");
+    }
+
+    #[test]
+    fn the_working_copy_panel_has_no_filter() {
+        let mut app = app();
+        app.focus = Panel::Info;
+        app.handle_key(key(KeyCode::Char('/')));
+        assert!(!app.filtering);
+    }
+
+    #[test]
+    fn a_file_is_read_once_until_the_next_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("new.txt"), "first\n").unwrap();
+        let mut app = App::new(Svn::new(dir.path()));
+        app.files = vec![FileStatus {
+            path: "new.txt".into(),
+            item: Item::Unversioned,
+        }];
+        app.show_selected();
+        assert_eq!(app.main, vec!["first"]);
+        std::fs::write(dir.path().join("new.txt"), "second\n").unwrap();
+        app.show_selected();
+        assert_eq!(app.main, vec!["first"]);
+        app.reload();
+        app.files = vec![FileStatus {
+            path: "new.txt".into(),
+            item: Item::Unversioned,
+        }];
+        app.show_selected();
+        assert_eq!(app.main, vec!["second"]);
+    }
+
+    #[test]
+    fn a_failed_diff_is_not_kept() {
+        let mut app = app();
+        app.files = vec![FileStatus {
+            path: "a.txt".into(),
+            item: Item::Modified,
+        }];
+        app.show_selected();
+        assert!(app.message.is_some());
+        assert!(app.file_views.is_empty());
+    }
+
+    fn trunk() -> Info {
+        Info {
+            url: "file:///nonexistent/trunk".into(),
+            relative_url: "^/trunk".into(),
+            root: "file:///nonexistent".into(),
+            uuid: "1280617a-0d77-4d1c-9834-544e47f3f0e5".into(),
+            revision: 1,
+        }
+    }
+
+    fn revisions(log: &[LogEntry]) -> Vec<u64> {
+        log.iter().map(|e| e.revision).collect()
+    }
+
+    fn reading(app: &App) -> Option<LogRead> {
+        app.log_loading.as_ref().map(|(read, _)| *read)
+    }
+
+    #[test]
+    fn a_stored_log_shows_at_once_and_only_newer_revisions_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(dir.path(), &trunk().uuid, "^/trunk").unwrap();
+        store.append(&[entry(5), entry(4)]).unwrap();
+        let mut app = app();
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.info = Some(trunk());
+        app.reload();
+        assert_eq!(revisions(&app.log), vec![5, 4]);
+        assert_eq!(reading(&app), Some(LogRead::Newer { since: 5 }));
+        app.focus = Panel::Log;
+        app.handle_key(key(KeyCode::Char('j')));
+        app.add_log_result(LogRead::Newer { since: 5 }, Ok(vec![entry(7), entry(6)]));
+        assert_eq!(revisions(&app.log), vec![7, 6, 5, 4]);
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(4));
+        assert_eq!(revisions(&store.read().unwrap()), vec![7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn pages_read_from_the_server_are_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.info = Some(trunk());
+        app.reload();
+        assert_eq!(reading(&app), Some(LogRead::Older));
+        app.add_log_page(Ok(vec![entry(3), entry(1)]));
+        let store = LogStore::open(dir.path(), &trunk().uuid, "^/trunk").unwrap();
+        assert_eq!(revisions(&store.read().unwrap()), vec![3, 1]);
+    }
+
+    #[test]
+    fn without_a_cache_folder_nothing_is_stored() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.reload();
+        assert_eq!(app.log_store, None);
+        assert_eq!(reading(&app), Some(LogRead::Older));
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_written_only_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "").unwrap();
+        let mut app = app();
+        app.cache_dir = Some(blocker);
+        app.info = Some(trunk());
+        app.reload();
+        app.add_log_page(Ok(vec![entry(2)]));
+        assert_eq!(revisions(&app.log), vec![2]);
+        assert!(
+            app.message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("cannot store the log in"))
+        );
+    }
+
+    #[test]
+    fn a_failed_newer_read_keeps_paging_the_stored_log() {
+        let mut app = app();
+        app.add_log_result(
+            LogRead::Newer { since: 5 },
+            Err(SvnError::Failed {
+                args: vec!["log".into()],
+                stderr: "svn: E170013: no server".into(),
+            }),
+        );
+        assert!(!app.log_done);
+        assert_eq!(app.message.as_deref(), Some("svn: E170013: no server"));
+    }
+
+    #[test]
+    fn shift_r_in_the_log_drops_the_stored_log_and_reads_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LogStore::open(dir.path(), &trunk().uuid, "^/trunk").unwrap();
+        store.append(&[entry(5), entry(4)]).unwrap();
+        let mut app = app();
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.info = Some(trunk());
+        app.reload();
+        app.focus = Panel::Log;
+        app.handle_key(key(KeyCode::Char('R')));
+        assert_eq!(app.popup, None);
+        assert!(app.log.is_empty());
+        assert!(!store.file().exists());
+        assert_eq!(reading(&app), Some(LogRead::Older));
+    }
+
+    #[test]
+    fn enter_in_the_log_filter_searches_the_server_and_esc_comes_back() {
+        let mut app = app();
+        app.info = Some(trunk());
+        app.focus = Panel::Log;
+        app.add_log_page(Ok((1..=LOG_PAGE as u64).rev().map(entry).collect()));
+        app.handle_key(key(KeyCode::Char('j')));
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "needle");
+        assert!(app.visible_log().is_empty());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(!app.filtering);
+        assert_eq!(app.log_search.as_deref(), Some("needle"));
+        assert_eq!(reading(&app), Some(LogRead::Search));
+        assert!(app.log.is_empty());
+        app.add_log_result(LogRead::Search, Ok(vec![entry(1000), entry(3)]));
+        assert_eq!(app.visible_log(), vec![0, 1]);
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1000));
+        app.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(app.log_selected, 1);
+        assert!(app.log_done);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.log_search, None);
+        assert_eq!(app.log_filter, "");
+        assert_eq!(app.log.len(), LOG_PAGE as usize);
+        // The selection as it was when the search started; typing had reset it.
+        assert_eq!(app.log_selected, 0);
+        assert!(!app.log_done);
+    }
+
+    #[test]
+    fn search_results_are_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.cache_dir = Some(dir.path().to_path_buf());
+        app.info = Some(trunk());
+        app.reload();
+        app.focus = Panel::Log;
+        app.log_filter = "x".into();
+        app.search_log("x".into());
+        app.add_log_result(LogRead::Search, Ok(vec![entry(9)]));
+        let store = LogStore::open(dir.path(), &trunk().uuid, "^/trunk").unwrap();
+        assert!(store.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn enter_in_the_files_filter_does_not_search() {
+        let mut app = app();
+        files(&mut app);
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "a");
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.log_search, None);
+        assert_eq!(app.files_filter, "a");
+    }
+
+    #[test]
+    fn a_new_filter_or_a_reload_ends_the_search() {
+        let mut app = app();
+        app.focus = Panel::Log;
+        app.add_log_page(Ok(vec![entry(2), entry(1)]));
+        app.log_filter = "x".into();
+        app.search_log("x".into());
+        app.handle_key(key(KeyCode::Char('/')));
+        type_text(&mut app, "y");
+        assert_eq!(app.log_search, None);
+        assert_eq!(app.log.len(), 2);
+        app.search_log("xy".into());
+        app.reload();
+        assert_eq!(app.log_search, None);
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn click(column: u16, row: u16) -> MouseEvent {
+        mouse(MouseEventKind::Down(MouseButton::Left), column, row)
+    }
+
+    fn screen(app: &mut App) {
+        app.areas = crate::ui::layout(Rect::new(0, 0, 100, 30));
+    }
+
+    #[test]
+    fn a_click_focuses_a_panel_and_selects_the_row() {
+        let mut app = app();
+        screen(&mut app);
+        files(&mut app);
+        app.add_log_page(Ok(vec![entry(3), entry(2), entry(1)]));
+        // The Files panel starts at row 4; its first file is drawn on row 5.
+        app.handle_mouse(click(3, 7));
+        assert_eq!(app.focus, Panel::Files);
+        assert_eq!(app.file_selected, 2);
+        // A click on the border or below the last row changes nothing.
+        app.handle_mouse(click(3, 4));
+        app.handle_mouse(click(3, 9));
+        assert_eq!(app.file_selected, 2);
+        // The Log panel starts at row 17; its third revision is drawn on row 20.
+        app.handle_mouse(click(3, 20));
+        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(app.selected_log_entry().map(|e| e.revision), Some(1));
+        app.handle_mouse(click(3, 1));
+        assert_eq!(app.focus, Panel::Info);
+        app.handle_mouse(click(50, 10));
+        assert!(app.main_focused);
+        app.handle_mouse(click(99, 29));
+        assert!(app.main_focused);
+    }
+
+    #[test]
+    fn a_click_counts_rows_from_the_scrolled_list() {
+        let mut app = app();
+        screen(&mut app);
+        many_files(&mut app, 30);
+        app.handle_key(key(KeyCode::Char('G')));
+        // 11 rows shown, the last one selected: the list shows f19 to f29.
+        assert_eq!(
+            list_offset(app.file_selected, inner_rows(app.areas.files)),
+            19
+        );
+        app.handle_mouse(click(3, 5));
+        assert_eq!(app.file_selected, 19);
+    }
+
+    #[test]
+    fn the_wheel_moves_the_list_or_scrolls_the_main_pane() {
+        let mut app = app();
+        screen(&mut app);
+        files(&mut app);
+        app.add_log_page(Ok(vec![entry(3), entry(2), entry(1)]));
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 3, 6));
+        assert_eq!(app.file_selected, 1);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 3, 20));
+        assert_eq!(app.focus, Panel::Log);
+        assert_eq!(app.log_selected, 1);
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 3, 20));
+        assert_eq!(app.log_selected, 0);
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 10));
+        app.handle_mouse(mouse(MouseEventKind::ScrollDown, 50, 10));
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, 50, 10));
+        assert_eq!(app.main_scroll, 3);
+        assert!(!app.main_focused);
+    }
+
+    #[test]
+    fn the_mouse_does_nothing_over_a_popup_or_while_typing_a_filter() {
+        let mut app = app();
+        screen(&mut app);
+        files(&mut app);
+        app.popup = Some(Popup::Resolve { path: "a".into() });
+        app.handle_mouse(click(3, 1));
+        assert_eq!(app.focus, Panel::Files);
+        app.popup = None;
+        app.filtering = true;
+        app.handle_mouse(click(3, 1));
+        assert_eq!(app.focus, Panel::Files);
     }
 
     #[test]

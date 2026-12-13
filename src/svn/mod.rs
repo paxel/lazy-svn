@@ -56,6 +56,9 @@ impl SvnError {
     }
 }
 
+/// svn's error for a path that did not exist in the revision asked for.
+const NO_LOCATION: &str = "E195012";
+
 pub type Result<T> = std::result::Result<T, SvnError>;
 
 /// A Subversion working copy, driven through the `svn` command.
@@ -147,7 +150,33 @@ impl Svn {
             args.push(range);
         }
         args.push(url);
-        xml::parse_log(&self.run(&args)?)
+        match self.run(&args) {
+            Ok(text) => xml::parse_log(&text),
+            // Below the oldest revision the path did not exist yet: the log is complete.
+            Err(SvnError::Failed { stderr, .. })
+                if below.is_some() && stderr.contains(NO_LOCATION) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every log entry of `url` newer than `revision`, newest first. `revision` must be
+    /// one of `url`'s log: it is asked for too, as `HEAD:<revision+1>` fails at HEAD.
+    pub fn log_since(&self, url: &str, revision: u64) -> Result<Vec<LogEntry>> {
+        let range = format!("HEAD:{revision}");
+        let entries = xml::parse_log(&self.run(&["log", "--xml", "-v", "-r", &range, url])?)?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| e.revision > revision)
+            .collect())
+    }
+
+    /// Every log entry of `url` whose author, date, message or changed paths contain
+    /// `text`, searched by the server over the whole history, newest first.
+    pub fn log_search(&self, url: &str, text: &str) -> Result<Vec<LogEntry>> {
+        xml::parse_log(&self.run(&["log", "--xml", "-v", "--search", text, url])?)
     }
 
     /// Puts unversioned paths under version control.
